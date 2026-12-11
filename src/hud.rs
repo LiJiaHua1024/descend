@@ -2,6 +2,7 @@ use crate::icon::{get_tray_icon, TrayIconKind};
 use crate::renderer::{paint_hud, to_utf16_nul, ButtonAction, HudLayout, TextStyles};
 use crate::server::spawn_server;
 use crate::store::{detect_overfit, AppState, SessionStatus};
+use crate::theme::{palette, BackdropMode, ThemeId};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, Interface, PCWSTR};
@@ -18,7 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_MAINWINDOW, DWMSBT_NONE,
+    DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -48,17 +50,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, GWL_USERDATA, HTBOTTOM, HTBOTTOMLEFT,
-    HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
-    HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOWPOS, WM_APP, WM_CREATE,
-    WM_DESTROY, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    GWL_EXSTYLE, GWL_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOWPOS, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONUP,
+    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -78,6 +81,8 @@ const IDM_CLEAR_COMPARE: u32 = 1008;
 const IDM_EXIT: u32 = 1099;
 const IDM_SELECT_BASE: u32 = 2000;
 const IDM_COMPARE_BASE: u32 = 3000;
+const IDM_THEME_BASE: u32 = 4000;
+const IDM_BACKDROP_BASE: u32 = 4100;
 
 struct HudWindow {
     hwnd: HWND,
@@ -158,12 +163,12 @@ pub fn run_hud(addr: String, start_hidden: bool) -> Result<(), Box<dyn std::erro
             )
         };
 
-        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED;
+        let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if init_top {
             ex_style |= WS_EX_TOPMOST;
         }
         if init_ct {
-            ex_style |= WS_EX_TRANSPARENT;
+            ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
         }
 
         let mut win = Box::new(HudWindow {
@@ -187,7 +192,7 @@ pub fn run_hud(addr: String, start_hidden: bool) -> Result<(), Box<dyn std::erro
             ex_style,
             class_name,
             w!("descend"),
-            WS_POPUP,
+            WS_POPUP | WS_THICKFRAME,
             init_x.unwrap_or(100),
             init_y.unwrap_or(100),
             init_w,
@@ -214,38 +219,7 @@ pub fn run_hud(addr: String, start_hidden: bool) -> Result<(), Box<dyn std::erro
         };
         let _ = SetWindowPos(hwnd, None, px, py, phys_w, phys_h, SWP_NOZORDER | SWP_NOACTIVATE);
 
-        // Windows 11 DWM rounded corners, dark mode, shadow & subtle border
-        let _ = DwmExtendFrameIntoClientArea(
-            hwnd,
-            &MARGINS {
-                cyBottomHeight: 1,
-                ..Default::default()
-            },
-        );
-        let dark_val: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_val as *const _ as *const core::ffi::c_void,
-            4,
-        );
-        let corner = DWMWCP_ROUND;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            4,
-        );
-        let border_colorref: u32 = 0x003A_2B25; // COLORREF 0x00BBGGRR (#252B3A)
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &border_colorref as *const _ as *const core::ffi::c_void,
-            4,
-        );
-
-        let alpha = if init_ct { 178 } else { 244 };
-        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA);
+        win.apply_appearance(false);
 
         // Tray icon + hotkey + repaint coalescing timer
         add_tray_icon(hwnd, TrayIconKind::Idle, "descend");
@@ -294,6 +268,12 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_NCCALCSIZE || msg == WM_NCPAINT {
+        return LRESULT(0);
+    }
+    if msg == WM_NCACTIVATE || msg == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
     if msg == WM_CREATE {
         let cs = &*(lparam.0 as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWL_USERDATA, cs.lpCreateParams as isize);
@@ -517,9 +497,20 @@ impl HudWindow {
         self.ensure_rt()?;
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut rc);
+        let phys_w = (rc.right - rc.left).max(1) as u32;
+        let phys_h = (rc.bottom - rc.top).max(1) as u32;
+        if let Some(hwnd_rt) = &self.rt {
+            let cur_sz = hwnd_rt.GetPixelSize();
+            if cur_sz.width != phys_w || cur_sz.height != phys_h {
+                let _ = hwnd_rt.Resize(&D2D_SIZE_U {
+                    width: phys_w,
+                    height: phys_h,
+                });
+            }
+        }
         let scale = self.dpi / 96.0;
-        let dip_w = (rc.right - rc.left) as f32 / scale;
-        let dip_h = (rc.bottom - rc.top) as f32 / scale;
+        let dip_w = phys_w as f32 / scale;
+        let dip_h = phys_h as f32 / scale;
 
         let snap = {
             let g = self.state.lock().unwrap();
@@ -654,22 +645,128 @@ impl HudWindow {
         let _ = SetWindowPos(self.hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
 
+    unsafe fn apply_appearance(&mut self, recreate_rt: bool) {
+        let (theme, backdrop, click_through) = {
+            let g = self.state.lock().unwrap();
+            (g.config.theme, g.config.backdrop, g.config.click_through)
+        };
+        let pal = palette(theme);
+
+        let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+        if click_through {
+            ex |= (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
+            let _ = SetLayeredWindowAttributes(
+                self.hwnd,
+                windows::Win32::Foundation::COLORREF(0),
+                185,
+                LWA_ALPHA,
+            );
+        } else {
+            ex &= !((WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize);
+            SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
+        }
+
+        let dark_val: i32 = if pal.is_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark_val as *const _ as *const core::ffi::c_void,
+            4,
+        );
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const core::ffi::c_void,
+            4,
+        );
+        let _ = DwmSetWindowAttribute(
+            self.hwnd,
+            DWMWA_BORDER_COLOR,
+            &pal.dwm_border_colorref as *const _ as *const core::ffi::c_void,
+            4,
+        );
+
+        let effective_backdrop = if click_through {
+            BackdropMode::Solid
+        } else {
+            backdrop
+        };
+        match effective_backdrop {
+            BackdropMode::Solid => {
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &DWMSBT_NONE as *const _ as *const core::ffi::c_void,
+                    4,
+                );
+                let _ = DwmExtendFrameIntoClientArea(
+                    self.hwnd,
+                    &MARGINS {
+                        cyBottomHeight: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            BackdropMode::Acrylic => {
+                let _ = DwmExtendFrameIntoClientArea(
+                    self.hwnd,
+                    &MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    },
+                );
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &DWMSBT_TRANSIENTWINDOW as *const _ as *const core::ffi::c_void,
+                    4,
+                );
+            }
+            BackdropMode::Mica => {
+                let _ = DwmExtendFrameIntoClientArea(
+                    self.hwnd,
+                    &MARGINS {
+                        cxLeftWidth: -1,
+                        cxRightWidth: -1,
+                        cyTopHeight: -1,
+                        cyBottomHeight: -1,
+                    },
+                );
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_SYSTEMBACKDROP_TYPE,
+                    &DWMSBT_MAINWINDOW as *const _ as *const core::ffi::c_void,
+                    4,
+                );
+            }
+        }
+
+        if recreate_rt {
+            self.rt = None;
+        }
+        let _ = SetWindowPos(
+            self.hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        let _ = InvalidateRect(Some(self.hwnd), None, false);
+    }
+
     unsafe fn toggle_click_through(&mut self) {
-        let next = {
+        {
             let mut g = self.state.lock().unwrap();
             g.config.click_through = !g.config.click_through;
             g.save_config();
-            g.config.click_through
-        };
-        let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-        if next {
-            ex |= WS_EX_TRANSPARENT.0 as isize;
-        } else {
-            ex &= !(WS_EX_TRANSPARENT.0 as isize);
         }
-        SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex);
-        let alpha = if next { 178 } else { 244 };
-        let _ = SetLayeredWindowAttributes(self.hwnd, windows::Win32::Foundation::COLORREF(0), alpha, LWA_ALPHA);
+        self.apply_appearance(true);
     }
 
     unsafe fn save_window_geometry(&mut self) {
@@ -686,7 +783,7 @@ impl HudWindow {
     }
 
     unsafe fn show_context_menu(&mut self) {
-        let (vis, top, ct, auto_pop, trim, log, sessions_info, active_id, compare_id) = {
+        let (vis, top, ct, auto_pop, trim, log, cur_theme, cur_backdrop, sessions_info, active_id, compare_id) = {
             let g = self.state.lock().unwrap();
             let list: Vec<(String, String, Option<f64>, SessionStatus)> = g
                 .sessions
@@ -709,6 +806,8 @@ impl HudWindow {
                 g.config.auto_popup,
                 g.config.auto_trim,
                 g.config.log_scale,
+                g.config.theme,
+                g.config.backdrop,
                 list,
                 g.active_id.clone(),
                 g.compare_id.clone(),
@@ -718,13 +817,30 @@ impl HudWindow {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let Ok(sess_menu) = CreatePopupMenu() else {
+        let Ok(theme_menu) = CreatePopupMenu() else {
             let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            return;
+        };
+        let Ok(backdrop_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(theme_menu);
+            let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            return;
+        };
+        let Ok(sess_menu) = CreatePopupMenu() else {
+            let _ = DestroyMenu(backdrop_menu);
+            let _ = DestroyMenu(theme_menu);
+            let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             return;
         };
         let Ok(cmp_menu) = CreatePopupMenu() else {
             let _ = DestroyMenu(sess_menu);
+            let _ = DestroyMenu(backdrop_menu);
+            let _ = DestroyMenu(theme_menu);
             let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             return;
         };
 
@@ -768,6 +884,18 @@ impl HudWindow {
             }
         }
 
+        for (idx, t) in ThemeId::ALL.iter().enumerate() {
+            append_item(theme_menu, IDM_THEME_BASE + idx as u32, t.label(), *t == cur_theme, false);
+        }
+        for (idx, b) in BackdropMode::ALL.iter().enumerate() {
+            append_item(backdrop_menu, IDM_BACKDROP_BASE + idx as u32, b.label(), *b == cur_backdrop, false);
+        }
+        let tm_title = to_utf16_nul("Theme");
+        let _ = AppendMenuW(menu, MF_POPUP, theme_menu.0 as usize, PCWSTR(tm_title.as_ptr()));
+        let bm_title = to_utf16_nul("Backdrop");
+        let _ = AppendMenuW(menu, MF_POPUP, backdrop_menu.0 as usize, PCWSTR(bm_title.as_ptr()));
+
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         let sm_title = to_utf16_nul("Sessions");
         let _ = AppendMenuW(menu, MF_POPUP, sess_menu.0 as usize, PCWSTR(sm_title.as_ptr()));
         let cm_title = to_utf16_nul("Compare Reference");
@@ -791,6 +919,7 @@ impl HudWindow {
             None,
         );
         let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
         let cmd_id = cmd.0 as u32;
         match cmd_id {
@@ -847,6 +976,28 @@ impl HudWindow {
                         g.compare_id = Some(id.clone());
                     }
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+            }
+            x if (IDM_THEME_BASE..IDM_THEME_BASE + 16).contains(&x) => {
+                let idx = (x - IDM_THEME_BASE) as usize;
+                if let Some(&t) = ThemeId::ALL.get(idx) {
+                    {
+                        let mut g = self.state.lock().unwrap();
+                        g.config.theme = t;
+                        g.save_config();
+                    }
+                    self.apply_appearance(false);
+                }
+            }
+            x if (IDM_BACKDROP_BASE..IDM_BACKDROP_BASE + 16).contains(&x) => {
+                let idx = (x - IDM_BACKDROP_BASE) as usize;
+                if let Some(&b) = BackdropMode::ALL.get(idx) {
+                    {
+                        let mut g = self.state.lock().unwrap();
+                        g.config.backdrop = b;
+                        g.save_config();
+                    }
+                    self.apply_appearance(true);
                 }
             }
             _ => {}

@@ -2,6 +2,7 @@ use crate::store::{
     compute_y_bounds, detect_overfit, downsample_indices, map_y_val, monotone_cubic_beziers,
     nice_ticks, unmap_y_val, LossPoint, OverfitWarning, RenderSnapshot, SessionState, SessionStatus,
 };
+use crate::theme::{color_f, palette, BackdropMode, GridStyle, ThemeId, ThemePalette};
 use std::path::Path;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
@@ -260,6 +261,14 @@ pub fn paint_hud(
         let layout = HudLayout::compute(size.0, size.1);
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
+        let pal = palette(snap.config.theme);
+        let effective_backdrop = if snap.config.click_through {
+            BackdropMode::Solid
+        } else {
+            snap.config.backdrop
+        };
+        let is_translucent = effective_backdrop != BackdropMode::Solid;
+
         let is_alerted = snap
             .session
             .as_ref()
@@ -273,17 +282,41 @@ pub fn paint_hud(
         });
 
         // ============================================================
-        // LAYER 0: Window dark backdrop + subtle border + top sheen
+        // LAYER 0: Window backdrop + themed border + top sheen
         // ============================================================
-        let bg_col = rgba(0x10, 0x13, 0x18, 1.0);
-        rt.Clear(Some(&bg_col));
+        if is_translucent {
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+            let tint = match effective_backdrop {
+                BackdropMode::Acrylic => pal.bg_acrylic_tint,
+                BackdropMode::Mica => pal.bg_mica_tint,
+                BackdropMode::Solid => pal.bg_solid,
+            };
+            let tint_brush = rt.CreateSolidColorBrush(&color_f(tint), None)?;
+            rt.FillRectangle(
+                &D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: layout.width,
+                    bottom: layout.height,
+                },
+                &tint_brush,
+            );
+        } else {
+            let bg_col = color_f(pal.bg_solid);
+            rt.Clear(Some(&bg_col));
+        }
 
         let border_col = if is_alerted {
-            rgba(0xEF, 0x44, 0x44, 0.72)
+            color_f(pal.border_alert)
         } else if overfit.is_some() {
-            rgba(0xF5, 0x9E, 0x0B, 0.58)
+            color_f(pal.border_overfit)
         } else {
-            rgba(0x25, 0x2B, 0x3A, 1.0)
+            color_f(pal.border_normal)
         };
         let border_brush = rt.CreateSolidColorBrush(&border_col, None)?;
         let outer_rect = D2D_RECT_F {
@@ -294,7 +327,7 @@ pub fn paint_hud(
         };
         rt.DrawRectangle(&outer_rect, &border_brush, 1.0, None);
 
-        let sheen_brush = rt.CreateSolidColorBrush(&rgba(0xFF, 0xFF, 0xFF, 0.045), None)?;
+        let sheen_brush = rt.CreateSolidColorBrush(&color_f(pal.top_sheen), None)?;
         rt.DrawLine(
             Vector2::new(1.0, 1.5),
             Vector2::new(layout.width - 1.0, 1.5),
@@ -304,10 +337,15 @@ pub fn paint_hud(
         );
 
         // ============================================================
-        // LAYER 1: Inner chart card container + subtle horizontal gridlines
+        // LAYER 1: Inner chart card container + subtle grid (lines or dot matrix)
         // ============================================================
-        let chart_bg = rt.CreateSolidColorBrush(&rgba(0x14, 0x18, 0x22, 1.0), None)?;
-        let chart_border = rt.CreateSolidColorBrush(&rgba(0x20, 0x26, 0x35, 1.0), None)?;
+        let chart_fill = if is_translucent {
+            pal.chart_bg_translucent
+        } else {
+            pal.chart_bg_solid
+        };
+        let chart_bg = rt.CreateSolidColorBrush(&color_f(chart_fill), None)?;
+        let chart_border = rt.CreateSolidColorBrush(&color_f(pal.chart_border), None)?;
         let chart_rr = D2D1_ROUNDED_RECT {
             rect: layout.chart_card,
             radiusX: 7.0,
@@ -324,6 +362,28 @@ pub fn paint_hud(
         let mut mapped_raw: Vec<Vector2> = Vec::new();
         let mut mapped_eval: Vec<(f32, f32, f64, f64)> = Vec::new();
         let mut mapped_cmp: Vec<(f32, f32)> = Vec::new();
+
+        // Draw dot-matrix background inside chart card when theme uses DotMatrix
+        if pal.grid_style == GridStyle::DotMatrix {
+            let dot_brush = rt.CreateSolidColorBrush(&color_f(pal.grid_color), None)?;
+            let step_px = 14.0f32;
+            let mut gx = layout.chart_card.left + 12.0;
+            while gx <= layout.chart_card.right - 10.0 {
+                let mut gy = layout.chart_card.top + 10.0;
+                while gy <= layout.chart_card.bottom - 10.0 {
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2::new(gx, gy),
+                            radiusX: 0.75,
+                            radiusY: 0.75,
+                        },
+                        &dot_brush,
+                    );
+                    gy += step_px;
+                }
+                gx += step_px;
+            }
+        }
 
         if let Some(sess) = &snap.session {
             if !sess.points.is_empty() {
@@ -359,20 +419,22 @@ pub fn paint_hud(
                     plot.bottom - norm.clamp(-0.6, 2.2) * ph
                 };
 
-                // Gridlines (Layer 1)
-                let grid_brush = rt.CreateSolidColorBrush(&rgba(0xFF, 0xFF, 0xFF, 0.045), None)?;
+                // Gridlines / Y-ticks (Layer 1)
+                let grid_brush = rt.CreateSolidColorBrush(&color_f(pal.grid_color), None)?;
                 let ticks = nice_ticks(y_lo, y_hi, snap.config.log_scale, 3);
                 for tv in ticks {
                     let norm = ((tv - y_lo) / y_span) as f32;
                     let py = plot.bottom - norm * ph;
                     if py >= layout.chart_card.top + 8.0 && py <= layout.chart_card.bottom - 8.0 {
-                        rt.DrawLine(
-                            Vector2::new(layout.chart_card.left + 4.0, py),
-                            Vector2::new(layout.chart_card.right - 4.0, py),
-                            &grid_brush,
-                            1.0,
-                            None,
-                        );
+                        if pal.grid_style == GridStyle::HorizontalLines {
+                            rt.DrawLine(
+                                Vector2::new(layout.chart_card.left + 4.0, py),
+                                Vector2::new(layout.chart_card.right - 4.0, py),
+                                &grid_brush,
+                                1.0,
+                                None,
+                            );
+                        }
                         let label_val = unmap_y_val(tv, snap.config.log_scale);
                         tick_items.push((py, format_loss(label_val)));
                     }
@@ -412,10 +474,15 @@ pub fn paint_hud(
         // Clip curves cleanly inside chart card
         rt.PushAxisAlignedClip(&layout.chart_card, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        let accent_rgb = if is_alerted {
-            (0xF8u8, 0x71u8, 0x71u8)
+        let area_rgb = if is_alerted {
+            [pal.alert_curve[0], pal.alert_curve[1], pal.alert_curve[2]]
         } else {
-            (0x38u8, 0xBDu8, 0xF8u8)
+            pal.area_top_rgb
+        };
+        let end_dot_rgb = if is_alerted {
+            [pal.alert_curve[0], pal.alert_curve[1], pal.alert_curve[2]]
+        } else {
+            [pal.curve_end[0], pal.curve_end[1], pal.curve_end[2]]
         };
 
         // ============================================================
@@ -445,11 +512,11 @@ pub fn paint_hud(
             let stops = [
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.24),
+                    color: rgba(area_rgb[0], area_rgb[1], area_rgb[2], pal.area_top_alpha),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.0),
+                    color: rgba(area_rgb[0], area_rgb[1], area_rgb[2], 0.0),
                 },
             ];
             let stop_coll = rt.CreateGradientStopCollection(
@@ -477,7 +544,7 @@ pub fn paint_hud(
                 raw_sink.AddLines(&mapped_raw[1..]);
                 raw_sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 raw_sink.Close()?;
-                let raw_brush = rt.CreateSolidColorBrush(&rgba(0x60, 0xA5, 0xFA, 0.24), None)?;
+                let raw_brush = rt.CreateSolidColorBrush(&color_f(pal.raw_line), None)?;
                 rt.DrawGeometry(&raw_geo, &raw_brush, 1.0, None);
             }
 
@@ -508,11 +575,11 @@ pub fn paint_hud(
                     },
                     Some(&[3.0, 3.0]),
                 )?;
-                let cmp_brush = rt.CreateSolidColorBrush(&rgba(0x94, 0xA3, 0xB8, 0.42), None)?;
+                let cmp_brush = rt.CreateSolidColorBrush(&color_f(pal.compare_line), None)?;
                 rt.DrawGeometry(&cmp_geo, &cmp_brush, 1.25, Some(&dash_style));
             }
 
-            // Main EMA smooth curve
+            // Main EMA smooth curve (horizontal gradient from curve_start to curve_end)
             let ema_geo = factory.CreatePathGeometry()?;
             let esink = ema_geo.Open()?;
             esink.BeginFigure(Vector2::new(first.0, first.1), D2D1_FIGURE_BEGIN_HOLLOW);
@@ -535,12 +602,40 @@ pub fn paint_hud(
                 },
                 None,
             )?;
-            let ema_brush = rt.CreateSolidColorBrush(&rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 1.0), None)?;
-            rt.DrawGeometry(&ema_geo, &ema_brush, 2.0, Some(&round_stroke));
+
+            if is_alerted {
+                let ema_brush = rt.CreateSolidColorBrush(&color_f(pal.alert_curve), None)?;
+                rt.DrawGeometry(&ema_geo, &ema_brush, 2.0, Some(&round_stroke));
+            } else {
+                let c_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: color_f(pal.curve_start),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: color_f(pal.curve_end),
+                    },
+                ];
+                let c_coll = rt.CreateGradientStopCollection(
+                    &c_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )?;
+                let ema_grad = rt.CreateLinearGradientBrush(
+                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: Vector2::new(layout.plot_area.left, 0.0),
+                        endPoint: Vector2::new(layout.plot_area.right, 0.0),
+                    },
+                    None,
+                    &c_coll,
+                )?;
+                rt.DrawGeometry(&ema_geo, &ema_grad, 2.0, Some(&round_stroke));
+            }
 
             // Eval / Val curve
             if !mapped_eval.is_empty() {
-                let eval_brush = rt.CreateSolidColorBrush(&rgba(0xF5, 0x9E, 0x0B, 0.95), None)?;
+                let eval_brush = rt.CreateSolidColorBrush(&color_f(pal.eval_line), None)?;
                 if mapped_eval.len() >= 2 {
                     let ev_xy: Vec<(f32, f32)> = mapped_eval.iter().map(|&(x, y, _, _)| (x, y)).collect();
                     let ev_beziers = monotone_cubic_beziers(&ev_xy);
@@ -558,7 +653,7 @@ pub fn paint_hud(
                     ev_sink.Close()?;
                     rt.DrawGeometry(&ev_geo, &eval_brush, 1.5, Some(&round_stroke));
                 }
-                let ring_bg = rt.CreateSolidColorBrush(&rgba(0x14, 0x18, 0x22, 1.0), None)?;
+                let ring_bg = rt.CreateSolidColorBrush(&color_f(pal.eval_dot_ring), None)?;
                 for &(ex, ey, _, _) in &mapped_eval {
                     rt.FillEllipse(
                         &D2D1_ELLIPSE {
@@ -580,8 +675,8 @@ pub fn paint_hud(
             }
 
             // Latest point glow + dot
-            let halo_brush = rt.CreateSolidColorBrush(&rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.28), None)?;
-            let core_brush = rt.CreateSolidColorBrush(&rgba(0xF0, 0xF9, 0xFF, 1.0), None)?;
+            let halo_brush = rt.CreateSolidColorBrush(&rgba(end_dot_rgb[0], end_dot_rgb[1], end_dot_rgb[2], 0.28), None)?;
+            let core_brush = rt.CreateSolidColorBrush(&color_f(pal.latest_dot_core), None)?;
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2::new(last.0, last.1),
@@ -599,8 +694,8 @@ pub fn paint_hud(
                 &core_brush,
             );
         } else if let Some(&(sx, sy, _)) = mapped_points.first() {
-            let halo_brush = rt.CreateSolidColorBrush(&rgba(accent_rgb.0, accent_rgb.1, accent_rgb.2, 0.28), None)?;
-            let core_brush = rt.CreateSolidColorBrush(&rgba(0xF0, 0xF9, 0xFF, 1.0), None)?;
+            let halo_brush = rt.CreateSolidColorBrush(&rgba(end_dot_rgb[0], end_dot_rgb[1], end_dot_rgb[2], 0.28), None)?;
+            let core_brush = rt.CreateSolidColorBrush(&color_f(pal.latest_dot_core), None)?;
             rt.FillEllipse(
                 &D2D1_ELLIPSE {
                     point: Vector2::new(sx, sy),
@@ -623,7 +718,7 @@ pub fn paint_hud(
         // LAYER 5 (inside chart): Y-axis tick pills + Hover crosshair + Empty state
         // ============================================================
         if empty_or_single {
-            let base_brush = rt.CreateSolidColorBrush(&rgba(0xFF, 0xFF, 0xFF, 0.04), None)?;
+            let base_brush = rt.CreateSolidColorBrush(&color_f(pal.grid_color), None)?;
             let mid_y = (layout.chart_card.top + layout.chart_card.bottom) * 0.5 + 14.0;
             rt.DrawLine(
                 Vector2::new(layout.plot_area.left, mid_y),
@@ -632,7 +727,7 @@ pub fn paint_hud(
                 1.0,
                 None,
             );
-            let muted = rt.CreateSolidColorBrush(&rgba(0x64, 0x74, 0x8B, 1.0), None)?;
+            let muted = rt.CreateSolidColorBrush(&color_f(pal.text_muted), None)?;
             draw_text(
                 rt,
                 "Waiting for training metrics",
@@ -647,8 +742,8 @@ pub fn paint_hud(
             );
         } else {
             // Tick labels with semi-opaque backing pills so curves NEVER cross text
-            let pill_bg = rt.CreateSolidColorBrush(&rgba(0x14, 0x18, 0x22, 0.88), None)?;
-            let tick_fg = rt.CreateSolidColorBrush(&rgba(0x64, 0x74, 0x8B, 1.0), None)?;
+            let pill_bg = rt.CreateSolidColorBrush(&color_f(pal.tick_pill_bg), None)?;
+            let tick_fg = rt.CreateSolidColorBrush(&color_f(pal.tick_fg), None)?;
             for (py, label) in &tick_items {
                 let tw = measure_text_width(dwrite, label, &styles.mono_tiny)?;
                 let pill = D2D1_ROUNDED_RECT {
@@ -685,7 +780,7 @@ pub fn paint_hud(
                     .min_by(|a, b| (a.0 - hx).abs().partial_cmp(&(b.0 - hx).abs()).unwrap())
                 {
                     let pt = &sess.points[pt_idx];
-                    let hair_brush = rt.CreateSolidColorBrush(&rgba(0xE2, 0xE8, 0xF0, 0.28), None)?;
+                    let hair_brush = rt.CreateSolidColorBrush(&color_f(pal.crosshair), None)?;
                     rt.DrawLine(
                         Vector2::new(px, layout.chart_card.top + 4.0),
                         Vector2::new(px, layout.chart_card.bottom - 4.0),
@@ -694,7 +789,7 @@ pub fn paint_hud(
                         None,
                     );
 
-                    let ring_brush = rt.CreateSolidColorBrush(&rgba(0xF8, 0xFA, 0xFC, 0.95), None)?;
+                    let ring_brush = rt.CreateSolidColorBrush(&color_f(pal.hover_ring), None)?;
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
                             point: Vector2::new(px, py),
@@ -744,13 +839,13 @@ pub fn paint_hud(
                         radiusX: 5.0,
                         radiusY: 5.0,
                     };
-                    let tip_bg = rt.CreateSolidColorBrush(&rgba(0x0B, 0x0E, 0x14, 0.94), None)?;
-                    let tip_border = rt.CreateSolidColorBrush(&rgba(0x31, 0x3A, 0x4E, 1.0), None)?;
+                    let tip_bg = rt.CreateSolidColorBrush(&color_f(pal.tooltip_bg), None)?;
+                    let tip_border = rt.CreateSolidColorBrush(&color_f(pal.tooltip_border), None)?;
                     rt.FillRoundedRectangle(&tip_rr, &tip_bg);
                     rt.DrawRoundedRectangle(&tip_rr, &tip_border, 1.0, None);
 
-                    let tip_primary = rt.CreateSolidColorBrush(&rgba(0xF1, 0xF5, 0xF9, 1.0), None)?;
-                    let tip_secondary = rt.CreateSolidColorBrush(&rgba(0x94, 0xA3, 0xB8, 1.0), None)?;
+                    let tip_primary = rt.CreateSolidColorBrush(&color_f(pal.tooltip_primary), None)?;
+                    let tip_secondary = rt.CreateSolidColorBrush(&color_f(pal.tooltip_secondary), None)?;
                     draw_text(
                         rt,
                         &line1,
@@ -784,8 +879,8 @@ pub fn paint_hud(
         // ============================================================
         // LAYER 5 (Top Bar & Bottom Bar): Always above chart card
         // ============================================================
-        paint_top_bar(rt, dwrite, styles, &layout, snap, overfit)?;
-        paint_bottom_bar(rt, dwrite, styles, &layout, snap, overfit)?;
+        paint_top_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
+        paint_bottom_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
 
         Ok(())
     }
@@ -798,20 +893,21 @@ unsafe fn paint_top_bar(
     layout: &HudLayout,
     snap: &RenderSnapshot,
     overfit: Option<OverfitWarning>,
+    pal: &ThemePalette,
 ) -> windows::core::Result<()> {
     let session = snap.session.as_ref();
-    let dot_rgb = match session.map(|s| s.status) {
-        Some(SessionStatus::Running) if overfit.is_some() => (0xF5u8, 0x9Eu8, 0x0Bu8),
-        Some(SessionStatus::Running) => (0x34u8, 0xD3u8, 0x99u8),
-        Some(SessionStatus::Alerted) => (0xF8, 0x71, 0x71),
-        Some(SessionStatus::Stopped) => (0x64, 0x74, 0x8B),
-        Some(SessionStatus::Completed(Some(c))) if c != 0 => (0xF5, 0x9E, 0x0B),
-        Some(SessionStatus::Completed(_)) => (0x38, 0xBD, 0xF8),
-        None => (0x64, 0x74, 0x8B),
+    let dot_rgba = match session.map(|s| s.status) {
+        Some(SessionStatus::Running) if overfit.is_some() => pal.status_warn,
+        Some(SessionStatus::Running) => pal.status_running,
+        Some(SessionStatus::Alerted) => pal.status_alert,
+        Some(SessionStatus::Stopped) => pal.status_stopped,
+        Some(SessionStatus::Completed(Some(c))) if c != 0 => pal.status_warn,
+        Some(SessionStatus::Completed(_)) => pal.status_completed_ok,
+        None => pal.status_stopped,
     };
     let dot_center = Vector2::new(layout.top_bar.left + 5.0, 21.0);
-    let halo = rt.CreateSolidColorBrush(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 0.25), None)?;
-    let core = rt.CreateSolidColorBrush(&rgba(dot_rgb.0, dot_rgb.1, dot_rgb.2, 1.0), None)?;
+    let halo = rt.CreateSolidColorBrush(&rgba(dot_rgba[0], dot_rgba[1], dot_rgba[2], 0.25), None)?;
+    let core = rt.CreateSolidColorBrush(&color_f(dot_rgba), None)?;
     rt.FillEllipse(
         &D2D1_ELLIPSE {
             point: dot_center,
@@ -843,11 +939,11 @@ unsafe fn paint_top_bar(
                 ButtonAction::Hide => false,
             };
             let bg_col = if is_hov {
-                rgba(0x28, 0x31, 0x45, 1.0)
+                color_f(pal.btn_bg_hover)
             } else if is_active {
-                rgba(0x16, 0x2C, 0x44, 1.0)
+                color_f(pal.btn_bg_active)
             } else {
-                rgba(0x19, 0x1E, 0x2A, 1.0)
+                color_f(pal.btn_bg)
             };
             let bg_brush = rt.CreateSolidColorBrush(&bg_col, None)?;
             rt.FillRoundedRectangle(
@@ -859,11 +955,11 @@ unsafe fn paint_top_bar(
                 &bg_brush,
             );
             let fg_col = if is_active {
-                rgba(0x38, 0xBD, 0xF8, 1.0)
+                color_f(pal.btn_fg_active)
             } else if is_hov {
-                rgba(0xF1, 0xF5, 0xF9, 1.0)
+                color_f(pal.btn_fg_hover)
             } else {
-                rgba(0x94, 0xA3, 0xB8, 1.0)
+                color_f(pal.btn_fg)
             };
             let fg_brush = rt.CreateSolidColorBrush(&fg_col, None)?;
             draw_button_glyph(rt, *act, rect, &fg_brush);
@@ -875,7 +971,7 @@ unsafe fn paint_top_bar(
             let lw = measure_text_width(dwrite, &loss_str, &styles.mono_hero)?;
             let l_left = buttons_left - 8.0 - lw;
             if l_left > layout.top_bar.left + 120.0 {
-                let hero_fg = rt.CreateSolidColorBrush(&rgba(0xF1, 0xF5, 0xF9, 1.0), None)?;
+                let hero_fg = rt.CreateSolidColorBrush(&color_f(pal.text_hero), None)?;
                 draw_text(
                     rt,
                     &loss_str,
@@ -917,9 +1013,9 @@ unsafe fn paint_top_bar(
                         bottom: 29.0,
                     };
                     let (pbg, pfg) = if pct <= 0.0 {
-                        (rgba(0x10, 0xB9, 0x81, 0.16), rgba(0x34, 0xD3, 0x99, 1.0))
+                        (color_f(pal.delta_down_bg), color_f(pal.delta_down_fg))
                     } else {
-                        (rgba(0xEF, 0x44, 0x44, 0.18), rgba(0xF8, 0x71, 0x71, 1.0))
+                        (color_f(pal.delta_up_bg), color_f(pal.delta_up_fg))
                     };
                     let bg_b = rt.CreateSolidColorBrush(&pbg, None)?;
                     let fg_b = rt.CreateSolidColorBrush(&pfg, None)?;
@@ -949,7 +1045,7 @@ unsafe fn paint_top_bar(
 
             let loss_str = format_loss(last.ema);
             let lw = measure_text_width(dwrite, &loss_str, &styles.mono_hero)?;
-            let hero_fg = rt.CreateSolidColorBrush(&rgba(0xF8, 0xFA, 0xFC, 1.0), None)?;
+            let hero_fg = rt.CreateSolidColorBrush(&color_f(pal.text_hero), None)?;
             draw_text(
                 rt,
                 &loss_str,
@@ -998,8 +1094,8 @@ unsafe fn paint_top_bar(
                 right: bx + bw,
                 bottom: 28.0,
             };
-            let b_bg = rt.CreateSolidColorBrush(&rgba(0x1A, 0x20, 0x2C, 1.0), None)?;
-            let b_fg = rt.CreateSolidColorBrush(&rgba(0x94, 0xA3, 0xB8, 1.0), None)?;
+            let b_bg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_bg), None)?;
+            let b_fg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_fg), None)?;
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
                     rect: badge_rect,
@@ -1024,7 +1120,7 @@ unsafe fn paint_top_bar(
         }
     }
 
-    let title_fg = rt.CreateSolidColorBrush(&rgba(0xF1, 0xF5, 0xF9, 1.0), None)?;
+    let title_fg = rt.CreateSolidColorBrush(&color_f(pal.text_primary), None)?;
     draw_text(
         rt,
         title,
@@ -1048,9 +1144,10 @@ unsafe fn paint_bottom_bar(
     layout: &HudLayout,
     snap: &RenderSnapshot,
     overfit: Option<OverfitWarning>,
+    pal: &ThemePalette,
 ) -> windows::core::Result<()> {
     let Some(sess) = &snap.session else {
-        let muted = rt.CreateSolidColorBrush(&rgba(0x64, 0x74, 0x8B, 1.0), None)?;
+        let muted = rt.CreateSolidColorBrush(&color_f(pal.text_muted), None)?;
         draw_text(
             rt,
             "Ctrl+Shift+L toggle   Right-click tray for menu",
@@ -1081,30 +1178,50 @@ unsafe fn paint_bottom_bar(
                 radiusX: 1.0,
                 radiusY: 1.0,
             };
-            let track_bg = rt.CreateSolidColorBrush(&rgba(0x1D, 0x23, 0x30, 1.0), None)?;
+            let track_bg = rt.CreateSolidColorBrush(&color_f(pal.progress_track), None)?;
             rt.FillRoundedRectangle(&track, &track_bg);
 
             let fill_w = (layout.bottom_bar.right - layout.bottom_bar.left) * ratio;
             if fill_w > 1.0 {
-                let fill_col = if sess.status == SessionStatus::Alerted {
-                    rgba(0xF8, 0x71, 0x71, 1.0)
-                } else {
-                    rgba(0x38, 0xBD, 0xF8, 0.9)
-                };
-                let fill_brush = rt.CreateSolidColorBrush(&fill_col, None)?;
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: layout.bottom_bar.left,
-                            top: bar_y,
-                            right: layout.bottom_bar.left + fill_w,
-                            bottom: bar_y + 2.0,
-                        },
-                        radiusX: 1.0,
-                        radiusY: 1.0,
+                let fill_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: layout.bottom_bar.left,
+                        top: bar_y,
+                        right: layout.bottom_bar.left + fill_w,
+                        bottom: bar_y + 2.0,
                     },
-                    &fill_brush,
-                );
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                };
+                if sess.status == SessionStatus::Alerted {
+                    let fill_brush = rt.CreateSolidColorBrush(&color_f(pal.alert_curve), None)?;
+                    rt.FillRoundedRectangle(&fill_rect, &fill_brush);
+                } else {
+                    let p_stops = [
+                        D2D1_GRADIENT_STOP {
+                            position: 0.0,
+                            color: color_f(pal.curve_start),
+                        },
+                        D2D1_GRADIENT_STOP {
+                            position: 1.0,
+                            color: color_f(pal.curve_end),
+                        },
+                    ];
+                    let p_coll = rt.CreateGradientStopCollection(
+                        &p_stops,
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )?;
+                    let p_grad = rt.CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: Vector2::new(layout.bottom_bar.left, 0.0),
+                            endPoint: Vector2::new(layout.bottom_bar.right, 0.0),
+                        },
+                        None,
+                        &p_coll,
+                    )?;
+                    rt.FillRoundedRectangle(&fill_rect, &p_grad);
+                }
             }
         }
     }
@@ -1145,8 +1262,8 @@ unsafe fn paint_bottom_bar(
             right: layout.bottom_bar.right,
             bottom: row_bottom - 2.0,
         };
-        let rbg = rt.CreateSolidColorBrush(&rgba(0xEF, 0x44, 0x44, 0.20), None)?;
-        let rfg = rt.CreateSolidColorBrush(&rgba(0xFC, 0xA5, 0xA5, 1.0), None)?;
+        let rbg = rt.CreateSolidColorBrush(&color_f(pal.alert_pill_bg), None)?;
+        let rfg = rt.CreateSolidColorBrush(&color_f(pal.alert_pill_fg), None)?;
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: pill_r,
@@ -1174,9 +1291,9 @@ unsafe fn paint_bottom_bar(
             right: layout.bottom_bar.right,
             bottom: row_bottom - 2.0,
         };
-        let abg = rt.CreateSolidColorBrush(&rgba(0xF5, 0x9E, 0x0B, 0.18), None)?;
-        let aborder = rt.CreateSolidColorBrush(&rgba(0xF5, 0x9E, 0x0B, 0.38), None)?;
-        let afg = rt.CreateSolidColorBrush(&rgba(0xFD, 0xE6, 0x8A, 1.0), None)?;
+        let abg = rt.CreateSolidColorBrush(&color_f(pal.overfit_pill_bg), None)?;
+        let aborder = rt.CreateSolidColorBrush(&color_f(pal.overfit_pill_border), None)?;
+        let afg = rt.CreateSolidColorBrush(&color_f(pal.overfit_pill_fg), None)?;
         let rr = D2D1_ROUNDED_RECT {
             rect: pill_r,
             radiusX: 4.0,
@@ -1197,7 +1314,7 @@ unsafe fn paint_bottom_bar(
             &afg,
         );
     } else {
-        let rfg = rt.CreateSolidColorBrush(&rgba(0x64, 0x74, 0x8B, 1.0), None)?;
+        let rfg = rt.CreateSolidColorBrush(&color_f(pal.text_muted), None)?;
         draw_text(
             rt,
             &right_text,
@@ -1215,9 +1332,9 @@ unsafe fn paint_bottom_bar(
     // Left telemetry chips: raw, val, lr, grad
     let mut cursor_x = layout.bottom_bar.left;
     let max_x = layout.bottom_bar.right - if has_pill { pill_w + 10.0 } else { right_w + 10.0 };
-    let lbl_brush = rt.CreateSolidColorBrush(&rgba(0x64, 0x74, 0x8B, 1.0), None)?;
-    let val_brush = rt.CreateSolidColorBrush(&rgba(0xCB, 0xD5, 0xE1, 1.0), None)?;
-    let val_amber = rt.CreateSolidColorBrush(&rgba(0xFB, 0xBF, 0x24, 1.0), None)?;
+    let lbl_brush = rt.CreateSolidColorBrush(&color_f(pal.text_muted), None)?;
+    let val_brush = rt.CreateSolidColorBrush(&color_f(pal.text_secondary), None)?;
+    let val_eval = rt.CreateSolidColorBrush(&color_f(pal.eval_line), None)?;
 
     let mut chips: Vec<(&str, String, bool)> = Vec::new();
     if let Some(last) = sess.points.last() {
@@ -1262,7 +1379,7 @@ unsafe fn paint_bottom_bar(
                 right: cursor_x + needed + 2.0,
                 bottom: row_bottom,
             },
-            if is_eval { &val_amber } else { &val_brush },
+            if is_eval { &val_eval } else { &val_brush },
         );
         cursor_x += needed + 12.0;
     }
@@ -1431,6 +1548,30 @@ pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
             paint_hud(&rt, &d2d, &dwrite, &styles, (dip_w, dip_h), &snap)?;
             rt.EndDraw(None, None)?;
 
+            let final_bitmap = if snap.config.backdrop != BackdropMode::Solid {
+                let comp_bmp = wic.CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+                let comp_rt: ID2D1RenderTarget = d2d.CreateWicBitmapRenderTarget(&comp_bmp, &props)?;
+                let fg_d2d = comp_rt.CreateBitmapFromWicBitmap(&bitmap, None)?;
+                comp_rt.BeginDraw();
+                comp_rt.Clear(Some(&rgba(0x75, 0x75, 0x75, 1.0)));
+                comp_rt.DrawBitmap(
+                    &fg_d2d,
+                    Some(&D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: dip_w,
+                        bottom: dip_h,
+                    }),
+                    1.0,
+                    windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+                comp_rt.EndDraw(None, None)?;
+                comp_bmp
+            } else {
+                bitmap
+            };
+
             let out_path = out_dir.join(filename);
             let wide = to_utf16_nul(&out_path.to_string_lossy());
             let stream = wic.CreateStream()?;
@@ -1445,7 +1586,7 @@ pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
             frame.SetSize(px_w, px_h)?;
             let mut fmt = GUID_WICPixelFormat32bppPBGRA;
             frame.SetPixelFormat(&mut fmt)?;
-            frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
+            frame.WriteSource(&final_bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
             frame.Commit()?;
             encoder.Commit()?;
         }
@@ -1510,51 +1651,84 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
     }
 
     let s_eval = make_session("coldread-qlora-r16", 120, 110, true, false);
-    let s_nan = make_session("qwen35-fp16-test", 100, 38, false, true);
+
+    let cfg_with = |theme: ThemeId| -> HudConfig {
+        HudConfig {
+            theme,
+            backdrop: BackdropMode::Solid,
+            ..HudConfig::default()
+        }
+    };
 
     vec![
         (
-            "normal.png",
+            "theme_obsidian.png",
             RenderSnapshot {
                 session: Some(s_norm.clone()),
                 compare_session: Some(s_cmp),
-                config: HudConfig::default(),
+                config: cfg_with(ThemeId::Obsidian),
                 hover_pos: None,
                 is_window_hovered: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
         (
-            "val_overfit.png",
+            "theme_paper_light.png",
             RenderSnapshot {
-                session: Some(s_eval),
+                session: Some(s_norm.clone()),
                 compare_session: None,
-                config: HudConfig::default(),
+                config: cfg_with(ThemeId::PaperLight),
                 hover_pos: None,
                 is_window_hovered: false,
-                now_ms: 1000 + 110 * 2400,
+                now_ms: 1000 + 96 * 2400,
             },
         ),
         (
-            "nan_alert.png",
+            "theme_phosphor.png",
             RenderSnapshot {
-                session: Some(s_nan),
+                session: Some(s_norm.clone()),
                 compare_session: None,
-                config: HudConfig::default(),
+                config: cfg_with(ThemeId::Phosphor),
                 hover_pos: None,
                 is_window_hovered: false,
-                now_ms: 1000 + 38 * 2400,
+                now_ms: 1000 + 96 * 2400,
             },
         ),
         (
-            "hover_tooltip.png",
+            "theme_velvet_dusk.png",
+            RenderSnapshot {
+                session: Some(s_norm.clone()),
+                compare_session: None,
+                config: cfg_with(ThemeId::VelvetDusk),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            "theme_velvet_dusk_acrylic_white_bg.png",
             RenderSnapshot {
                 session: Some(s_norm),
                 compare_session: None,
-                config: HudConfig::default(),
-                hover_pos: Some((225.0, 105.0)),
-                is_window_hovered: true,
+                config: HudConfig {
+                    theme: ThemeId::VelvetDusk,
+                    backdrop: BackdropMode::Acrylic,
+                    ..HudConfig::default()
+                },
+                hover_pos: None,
+                is_window_hovered: false,
                 now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            "theme_paper_light_overfit.png",
+            RenderSnapshot {
+                session: Some(s_eval),
+                compare_session: None,
+                config: cfg_with(ThemeId::PaperLight),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 110 * 2400,
             },
         ),
     ]

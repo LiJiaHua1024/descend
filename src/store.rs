@@ -1,4 +1,5 @@
 use crate::protocol::{now_ms, WireEvent};
+use crate::theme::{BackdropMode, ThemeId};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -21,6 +22,8 @@ pub struct HudConfig {
     pub auto_trim: bool,
     pub log_scale: bool,
     pub visible: bool,
+    pub theme: ThemeId,
+    pub backdrop: BackdropMode,
 }
 
 impl Default for HudConfig {
@@ -36,6 +39,8 @@ impl Default for HudConfig {
             auto_trim: true,
             log_scale: false,
             visible: true,
+            theme: ThemeId::Obsidian,
+            backdrop: BackdropMode::Solid,
         }
     }
 }

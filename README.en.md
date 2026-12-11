@@ -9,6 +9,7 @@
 ## Features
 
 - Single native Windows executable built with Win32, Direct2D, and DirectWrite.
+- Four built-in themes checked against W3C WCAG 2.1 contrast targets (Obsidian, Paper Light, dot-matrix Phosphor, and gradient Velvet Dusk), each independently pairable with Solid, Windows 11 Acrylic frosted glass, or Mica backdrops.
 - Runs alongside existing scripts with no code changes: `descend run` sets `PYTHONUNBUFFERED=1`, forwards stdout and stderr verbatim, and preserves the child process exit code.
 - Draws raw step loss alongside an EMA-smoothed monotone cubic curve, with `eval_loss` / `nll` overlay, warmup spike auto-trimming, logarithmic Y-axis scaling, and pinned reference run comparison.
 - Flags `NaN` or non-finite values immediately and shows a conservative amber overfit indicator when validation loss rises across consecutive evaluations while training loss continues to fall.
@@ -48,7 +49,7 @@ descend demo --nan
 
 - `Ctrl+Shift+L` toggles the overlay window globally.
 - Left-clicking the tray icon shows or hides the overlay.
-- Right-clicking the tray icon opens options for Always on Top, Click-Through, Auto-Show on New Run, Auto-Trim Warmup Spike, Logarithmic Y-Axis, switching or pinning recent sessions, Start with Windows, and Exit.
+- Right-clicking the tray icon opens options for Always on Top, Click-Through, Auto-Show on New Run, Auto-Trim Warmup Spike, Logarithmic Y-Axis, Theme and Backdrop selection, switching or pinning recent sessions, Start with Windows, and Exit.
 - Hovering the top-right corner of the overlay reveals quick toggles for Auto-Trim, Log Scale, Pin, and Hide.
 
 ## Building

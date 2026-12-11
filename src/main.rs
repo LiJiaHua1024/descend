@@ -6,6 +6,7 @@ mod protocol;
 mod renderer;
 mod server;
 mod store;
+mod theme;
 
 use clap::{Parser, Subcommand};
 use client::EventClient;
