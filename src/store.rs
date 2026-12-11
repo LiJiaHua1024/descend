@@ -251,21 +251,30 @@ impl AppState {
                 cmd,
                 ts_ms,
             } => {
+                let existed = self.sessions.iter().any(|s| s.id == *id);
                 let idx = self.ensure_session(id, Some(name), *ts_ms, !from_replay);
                 let sess = &mut self.sessions[idx];
                 sess.name = name.clone();
                 sess.cwd = cwd.clone();
                 sess.cmd = cmd.clone();
-                sess.status = SessionStatus::Running;
-                sess.started_at_ms = *ts_ms;
-                sess.updated_at_ms = *ts_ms;
-                sess.last_progress_ms = *ts_ms;
-                sess.ended_at_ms = None;
+                if sess.status != SessionStatus::Alerted {
+                    sess.status = SessionStatus::Running;
+                    sess.ended_at_ms = None;
+                }
+                if existed {
+                    sess.started_at_ms = sess.started_at_ms.min(*ts_ms);
+                    sess.updated_at_ms = sess.updated_at_ms.max(*ts_ms);
+                    sess.last_progress_ms = sess.last_progress_ms.max(*ts_ms);
+                } else {
+                    sess.started_at_ms = *ts_ms;
+                    sess.updated_at_ms = *ts_ms;
+                    sess.last_progress_ms = *ts_ms;
+                }
                 self.active_id = Some(id.clone());
-                if !from_replay && self.config.auto_popup {
+                if !from_replay && !existed && self.config.auto_popup {
                     self.pending_auto_show = true;
                 }
-                if !from_replay {
+                if !from_replay && !existed {
                     self.append_session_event(idx, ev);
                 }
             }
@@ -277,6 +286,9 @@ impl AppState {
             } => {
                 let idx = self.ensure_session(id, None, *ts_ms, !from_replay);
                 let sess = &mut self.sessions[idx];
+                let is_dup = *step <= sess.current_step
+                    && *ts_ms <= sess.updated_at_ms
+                    && (total_steps.is_none() || sess.total_steps == *total_steps);
                 if sess.status == SessionStatus::Stopped {
                     sess.status = SessionStatus::Running;
                     sess.ended_at_ms = None;
@@ -288,8 +300,8 @@ impl AppState {
                 if total_steps.is_some() {
                     sess.total_steps = *total_steps;
                 }
-                sess.updated_at_ms = *ts_ms;
-                if !from_replay {
+                sess.updated_at_ms = sess.updated_at_ms.max(*ts_ms);
+                if !from_replay && !is_dup {
                     self.append_session_event(idx, ev);
                 }
             }
@@ -310,24 +322,40 @@ impl AppState {
                     sess.status = SessionStatus::Running;
                     sess.ended_at_ms = None;
                 }
-                sess.updated_at_ms = *ts_ms;
+                let is_newer_or_equal = *ts_ms >= sess.updated_at_ms;
+                sess.updated_at_ms = sess.updated_at_ms.max(*ts_ms);
                 if let Some(tot) = total_steps {
                     sess.total_steps = Some(*tot);
                 }
-                if lr.is_some() {
-                    sess.latest_lr = *lr;
+                if is_newer_or_equal {
+                    if lr.is_some() {
+                        sess.latest_lr = *lr;
+                    }
+                    if grad_norm.is_some() {
+                        sess.latest_grad_norm = *grad_norm;
+                    }
+                    if epoch.is_some() {
+                        sess.latest_epoch = *epoch;
+                    }
                 }
-                if grad_norm.is_some() {
-                    sess.latest_grad_norm = *grad_norm;
-                }
-                if epoch.is_some() {
-                    sess.latest_epoch = *epoch;
-                }
+
+                let loss_is_dup = match loss {
+                    Some(l) if l.is_finite() => sess.points.iter().any(|p| {
+                        p.ts_ms == *ts_ms
+                            && match step {
+                                Some(s) => (p.step - *s as f64).abs() < 1e-9,
+                                None => (p.loss - *l).abs() <= 1e-12,
+                            }
+                    }),
+                    _ => false,
+                };
 
                 let resolved_step = match step {
                     Some(s) => *s,
                     None => {
-                        if loss.is_some() {
+                        if loss_is_dup {
+                            sess.current_step
+                        } else if loss.is_some() {
                             sess.current_step.saturating_add(1)
                         } else {
                             sess.current_step.max(1)
@@ -335,20 +363,15 @@ impl AppState {
                     }
                 };
                 if resolved_step > sess.current_step || (loss.is_some() && sess.points.is_empty()) {
-                    sess.last_progress_ms = *ts_ms;
+                    sess.last_progress_ms = sess.last_progress_ms.max(*ts_ms);
                 }
                 sess.current_step = sess.current_step.max(resolved_step);
 
                 if let Some(l) = loss {
-                    if l.is_finite() {
+                    if l.is_finite() && !loss_is_dup {
                         let prev_ema = sess.points.last().map(|p| p.ema);
                         let ema = ema_step(prev_ema, *l, EMA_ALPHA);
                         let step_f = resolved_step as f64;
-                        if let Some(last) = sess.points.last_mut() {
-                            if (last.step - step_f).abs() < 1e-9 && sess.points.len() == 1 && resolved_step == 0 {
-                                // normal append
-                            }
-                        }
                         sess.points.push(LossPoint {
                             step: step_f,
                             loss: *l,
@@ -361,8 +384,14 @@ impl AppState {
                     }
                 }
 
+                let eval_is_dup = match eval_loss {
+                    Some(el) if el.is_finite() => sess.eval_points.iter().any(|e| {
+                        e.ts_ms == *ts_ms && (e.step - resolved_step as f64).abs() < 1e-9
+                    }),
+                    _ => false,
+                };
                 if let Some(el) = eval_loss {
-                    if el.is_finite() {
+                    if el.is_finite() && !eval_is_dup {
                         sess.eval_points.push(EvalPoint {
                             step: resolved_step as f64,
                             eval_loss: *el,
@@ -371,7 +400,11 @@ impl AppState {
                     }
                 }
 
-                if !from_replay {
+                let has_new_loss = loss.is_some_and(|l| l.is_finite() && !loss_is_dup);
+                let has_new_eval = eval_loss.is_some_and(|el| el.is_finite() && !eval_is_dup);
+                let is_full_dup =
+                    !has_new_loss && !has_new_eval && (loss.is_some() || eval_loss.is_some());
+                if !from_replay && !is_full_dup {
                     self.append_session_event(idx, ev);
                 }
             }
@@ -383,10 +416,13 @@ impl AppState {
             } => {
                 let idx = self.ensure_session(id, None, *ts_ms, !from_replay);
                 let sess = &mut self.sessions[idx];
+                let is_dup = sess.status == SessionStatus::Alerted
+                    && sess.alert_message.as_deref() == Some(message.as_str())
+                    && *ts_ms <= sess.updated_at_ms;
                 sess.status = SessionStatus::Alerted;
                 sess.alert_message = Some(message.clone());
-                sess.updated_at_ms = *ts_ms;
-                if !from_replay {
+                sess.updated_at_ms = sess.updated_at_ms.max(*ts_ms);
+                if !from_replay && !is_dup {
                     if self.config.auto_popup {
                         self.pending_auto_show = true;
                     }
@@ -400,6 +436,8 @@ impl AppState {
             } => {
                 let idx = self.ensure_session(id, None, *ts_ms, !from_replay);
                 let sess = &mut self.sessions[idx];
+                let is_dup = matches!(sess.status, SessionStatus::Completed(_))
+                    && sess.ended_at_ms == Some(*ts_ms);
                 if sess.status != SessionStatus::Alerted {
                     sess.status = match exit_code {
                         Some(code) => SessionStatus::Completed(Some(*code)),
@@ -408,8 +446,8 @@ impl AppState {
                     };
                 }
                 sess.ended_at_ms = Some(*ts_ms);
-                sess.updated_at_ms = *ts_ms;
-                if !from_replay {
+                sess.updated_at_ms = sess.updated_at_ms.max(*ts_ms);
+                if !from_replay && !is_dup {
                     self.append_session_event(idx, ev);
                 }
             }
@@ -1138,5 +1176,76 @@ mod tests {
         assert!(!st.any_running());
         assert_eq!(st.active_session().unwrap().status, SessionStatus::Stopped);
         assert!(st.active_session().unwrap().ended_at_ms.is_some());
+    }
+
+    #[test]
+    fn apply_event_is_idempotent_on_reconnect_replay() {
+        let mut st = AppState::in_memory();
+        let events = vec![
+            WireEvent::Start {
+                id: "s-idem".into(),
+                name: "idem".into(),
+                cwd: None,
+                cmd: None,
+                ts_ms: 1000,
+            },
+            WireEvent::Metric {
+                id: "s-idem".into(),
+                step: Some(1),
+                total_steps: Some(10),
+                epoch: Some(0.1),
+                loss: Some(2.6),
+                eval_loss: None,
+                lr: Some(1e-4),
+                grad_norm: Some(1.0),
+                ts_ms: 2000,
+            },
+            WireEvent::Metric {
+                id: "s-idem".into(),
+                step: Some(2),
+                total_steps: Some(10),
+                epoch: Some(0.2),
+                loss: Some(2.1),
+                eval_loss: Some(2.3),
+                lr: Some(8e-5),
+                grad_norm: Some(0.8),
+                ts_ms: 3000,
+            },
+            WireEvent::Progress {
+                id: "s-idem".into(),
+                step: 2,
+                total_steps: Some(10),
+                ts_ms: 3000,
+            },
+        ];
+
+        for ev in &events {
+            st.apply_event(ev, false);
+        }
+        st.mark_disconnected(&["s-idem".into()]);
+        for ev in &events {
+            st.apply_event(ev, false);
+        }
+        st.apply_event(
+            &WireEvent::Metric {
+                id: "s-idem".into(),
+                step: Some(3),
+                total_steps: Some(10),
+                epoch: Some(0.3),
+                loss: Some(1.7),
+                eval_loss: None,
+                lr: Some(6e-5),
+                grad_norm: Some(0.7),
+                ts_ms: 4000,
+            },
+            false,
+        );
+
+        let sess = st.active_session().unwrap();
+        assert_eq!(sess.status, SessionStatus::Running);
+        assert_eq!(sess.started_at_ms, 1000);
+        assert_eq!(sess.points.len(), 3);
+        assert_eq!(sess.eval_points.len(), 1);
+        assert_eq!(sess.current_step, 3);
     }
 }

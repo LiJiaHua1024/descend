@@ -110,7 +110,32 @@ pub fn detach_if_standalone_console() {
     }
 }
 
-pub fn run_hud(addr: String, start_hidden: bool) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_hud(
+    addr: String,
+    start_hidden: bool,
+    allow_hidden_desktop: bool,
+    no_desktop_hop: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !allow_hidden_desktop && !crate::desktop::is_interactive_default_desktop() {
+        if !no_desktop_hop && crate::desktop::can_access_default_desktop() {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut args = vec!["hud", "--addr", &addr, "--no-desktop-hop"];
+                if start_hidden {
+                    args.push("--hidden");
+                }
+                if crate::desktop::spawn_on_default_desktop(&exe, &args).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let ws = crate::desktop::current_window_station_name().unwrap_or_else(|| "<unknown>".into());
+        let desk = crate::desktop::current_desktop_name().unwrap_or_else(|| "<unknown>".into());
+        return Err(format!(
+            "current desktop is '{ws}\\{desk}' (not interactive WinSta0\\Default); refusing to start an invisible HUD"
+        )
+        .into());
+    }
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 

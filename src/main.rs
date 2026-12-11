@@ -1,4 +1,5 @@
 mod client;
+mod desktop;
 mod hud;
 mod icon;
 mod parser;
@@ -67,6 +68,10 @@ enum Commands {
         hidden: bool,
         #[arg(long)]
         addr: Option<String>,
+        #[arg(long, hide = true)]
+        allow_hidden_desktop: bool,
+        #[arg(long, hide = true)]
+        no_desktop_hop: bool,
     },
     /// Emit synthetic training logs (CPU-only) to test or demo the HUD
     Demo {
@@ -98,16 +103,26 @@ fn main() {
     let code = match cli.command {
         None => {
             hud::detach_if_standalone_console();
-            if let Err(e) = hud::run_hud(default_addr(), false) {
+            if let Err(e) = hud::run_hud(default_addr(), false, false, false) {
                 eprintln!("descend hud error: {e}");
                 1
             } else {
                 0
             }
         }
-        Some(Commands::Hud { hidden, addr }) => {
+        Some(Commands::Hud {
+            hidden,
+            addr,
+            allow_hidden_desktop,
+            no_desktop_hop,
+        }) => {
             hud::detach_if_standalone_console();
-            if let Err(e) = hud::run_hud(addr.unwrap_or_else(default_addr), hidden) {
+            if let Err(e) = hud::run_hud(
+                addr.unwrap_or_else(default_addr),
+                hidden,
+                allow_hidden_desktop,
+                no_desktop_hop,
+            ) {
                 eprintln!("descend hud error: {e}");
                 1
             } else {
