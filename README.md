@@ -1,63 +1,65 @@
 # descend
 
-`descend` wraps model training commands or tails log files and plots live loss curves in a small, always-on-top Windows overlay controlled from the system tray.
+简体中文 | [English](README.en.md)
+
+`descend` 是一个运行在 Windows 上的轻量级训练 Loss 实时监控浮窗与命令行日志转发工具。无需修改训练脚本，只需用它包装训练命令或盯住日志文件，就能在屏幕角落的置顶小窗里实时查看损失曲线。
 
 ![descend HUD](docs/screenshot.png)
 
-## Features
+## 特性
 
-- Single native Windows executable built with Win32, Direct2D, and DirectWrite.
-- Runs alongside existing scripts with no code changes: `descend run` sets `PYTHONUNBUFFERED=1`, forwards stdout and stderr verbatim, and preserves the child process exit code.
-- Draws raw step loss alongside an EMA-smoothed monotone cubic curve, with `eval_loss` / `nll` overlay, warmup spike auto-trimming, logarithmic Y-axis scaling, and pinned reference run comparison.
-- Flags `NaN` or non-finite values immediately and shows a conservative amber overfit indicator when validation loss rises across consecutive evaluations while training loss continues to fall.
-- Parses HuggingFace `transformers` / `trl` Python dicts, JSONL lines, generic `key=value` or `key: value` logs, and `tqdm` progress bars.
-- Works over SSH port forwarding for watching remote GPU training runs on a local Windows desktop.
+- 单个原生 Windows 可执行文件，基于 Win32、Direct2D 与 DirectWrite 构建，不依赖浏览器或 Python 运行时。
+- 对训练脚本零侵入：`descend run` 会自动注入 `PYTHONUNBUFFERED=1`，原样透传标准输出与标准错误，并完整保留子进程退出码；浮窗未运行或不可达时静默降级，不打断训练。
+- 同时绘制每步原始 loss 折线与 EMA 平滑单调三次曲线，支持叠加验证集 `eval_loss` / `nll`、自动裁切开头几步的高值陡降、对数纵轴切换以及历史参考曲线对比。
+- 遇到 `NaN` 或非有限值时立即以红框警示；当验证集连续多次高于历史最低点且训练 loss 仍在下降时，显示温和的琥珀黄过拟合提示。
+- 开箱解析 HuggingFace `transformers` / `trl` 单引号字典日志、JSONL、常见 `key=value` / `key: value` 日志以及 `tqdm` 进度条。
+- 基于本地环回端口（默认 `47891`）推流，配合 SSH 端口转发即可把远程 Linux GPU 服务器上的训练曲线实时拉回本地桌面查看。
 
-## Usage
+## 用法
 
-Wrap a training command:
+包装训练命令：
 
 ```powershell
 descend run -- uv run train.py
 descend run --name qwen35-sft -- uv run scripts/train.py --epochs 3
 ```
 
-Pipe stdout/stderr or watch an existing log file:
+通过管道接入或持续跟踪日志文件：
 
 ```powershell
 uv run train.py 2>&1 | descend pipe --name exp1
 descend watch train.log
 ```
 
-Monitor a remote Linux GPU host over SSH by forwarding the default local port (`47891`):
+配合 SSH 远程端口转发监控服务器训练：
 
 ```powershell
 ssh -R 47891:127.0.0.1:47891 user@remote-host
 ```
 
-Run a synthetic CPU-only demo without a GPU:
+运行无需 GPU 的合成数据演示：
 
 ```powershell
 descend demo
 descend demo --nan
 ```
 
-## Controls
+## 操作与快捷键
 
-- `Ctrl+Shift+L` toggles the overlay window globally.
-- Left-clicking the tray icon shows or hides the overlay.
-- Right-clicking the tray icon opens options for Always on Top, Click-Through, Auto-Show on New Run, Auto-Trim Warmup Spike, Logarithmic Y-Axis, switching or pinning recent sessions, Start with Windows, and Exit.
-- Hovering the top-right corner of the overlay reveals quick toggles for Auto-Trim, Log Scale, Pin, and Hide.
+- 全局快捷键 `Ctrl+Shift+L` 随时显示或隐藏浮窗。
+- 左键单击右下角系统托盘图标切换浮窗显示状态。
+- 右键托盘菜单可控制始终置顶、鼠标穿透、新训练自动弹出、开头陡降自动裁切、对数纵轴、切换或置灰对比历史会话、开机自启与退出。
+- 鼠标悬停浮窗右上角会显示自动裁切、对数坐标、置顶与隐藏的快捷按钮。
 
-## Building
+## 编译安装
 
 ```powershell
 cargo test
 cargo install --path .
 ```
 
-Session history and window preferences are stored under `%LOCALAPPDATA%\descend\`.
+会话历史与窗口设置保存在 `%LOCALAPPDATA%\descend\`。
 
-## License
+## 开源协议
 
 MIT
