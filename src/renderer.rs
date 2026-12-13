@@ -1,6 +1,7 @@
 use crate::store::{
     compute_y_bounds, detect_overfit, downsample_indices, map_y_val, monotone_cubic_beziers,
-    nice_ticks, unmap_y_val, LossPoint, OverfitWarning, RenderSnapshot, SessionState, SessionStatus,
+    nice_ticks, unmap_y_val, BackgroundAlertKind, LossPoint, OverfitWarning, RenderSnapshot,
+    SessionState, SessionStatus, SwitcherInfo,
 };
 use crate::theme::{color_f, palette, BackdropMode, GridStyle, ThemeId, ThemePalette};
 use std::mem::{size_of, ManuallyDrop};
@@ -156,6 +157,10 @@ impl HudLayout {
     pub fn in_chart(&self, x: f32, y: f32) -> bool {
         point_in_rect(x, y, &self.chart_card)
     }
+
+    pub fn in_top_bar(&self, _x: f32, y: f32) -> bool {
+        y <= self.top_bar.bottom + 2.0
+    }
 }
 
 pub fn point_in_rect(x: f32, y: f32, r: &D2D_RECT_F) -> bool {
@@ -278,7 +283,7 @@ pub fn paint_hud(
     styles: &TextStyles,
     size: (f32, f32),
     snap: &RenderSnapshot,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<Option<D2D_RECT_F>> {
     unsafe {
         let has_gpu_row = snap.config.show_gpu_stats && snap.gpu_stats.is_some();
         let layout = HudLayout::compute(size.0, size.1, has_gpu_row);
@@ -902,11 +907,11 @@ pub fn paint_hud(
         // ============================================================
         // LAYER 5 (Top Bar & Bottom Bar): Always above chart card
         // ============================================================
-        paint_top_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
+        let title_hit = paint_top_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
         paint_bottom_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
         paint_gpu_row(rt, dwrite, styles, &layout, snap, &pal)?;
 
-        Ok(())
+        Ok(title_hit)
     }
 }
 
@@ -918,7 +923,7 @@ unsafe fn paint_top_bar(
     snap: &RenderSnapshot,
     overfit: Option<OverfitWarning>,
     pal: &ThemePalette,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<Option<D2D_RECT_F>> {
     let session = snap.session.as_ref();
     let dot_rgba = match session.map(|s| s.status) {
         Some(SessionStatus::Running) if overfit.is_some() => pal.status_warn,
@@ -929,29 +934,13 @@ unsafe fn paint_top_bar(
         Some(SessionStatus::Completed(_)) => pal.status_completed_ok,
         None => pal.status_stopped,
     };
-    let dot_center = Vector2::new(layout.top_bar.left + 5.0, 21.0);
-    let halo = rt.CreateSolidColorBrush(&rgba(dot_rgba[0], dot_rgba[1], dot_rgba[2], 0.25), None)?;
-    let core = rt.CreateSolidColorBrush(&color_f(dot_rgba), None)?;
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: dot_center,
-            radiusX: 5.0,
-            radiusY: 5.0,
-        },
-        &halo,
-    );
-    rt.FillEllipse(
-        &D2D1_ELLIPSE {
-            point: dot_center,
-            radiusX: 2.6,
-            radiusY: 2.6,
-        },
-        &core,
-    );
 
-    // Right side: either hover icon buttons OR primary loss + delta badge
+    // Right side: either top-bar hover action buttons OR primary loss + delta badge
+    let top_bar_hovered = snap
+        .hover_pos
+        .is_some_and(|(hx, hy)| layout.in_top_bar(hx, hy));
     let buttons_left = layout.buttons[0].1.left;
-    let right_reserved = if snap.is_window_hovered {
+    let right_reserved = if top_bar_hovered {
         // Draw 4 subtle action icon buttons
         let hover_pos = snap.hover_pos;
         for (act, rect) in &layout.buttons {
@@ -989,32 +978,8 @@ unsafe fn paint_top_bar(
             draw_button_glyph(rt, *act, rect, &fg_brush);
         }
 
-        // If wide enough, also keep compact EMA number to the left of the buttons
-        if let Some(last) = session.and_then(|s| s.points.last()) {
-            let loss_str = format_loss(last.ema);
-            let lw = measure_text_width(dwrite, &loss_str, &styles.mono_hero)?;
-            let l_left = buttons_left - 8.0 - lw;
-            if l_left > layout.top_bar.left + 120.0 {
-                let hero_fg = rt.CreateSolidColorBrush(&color_f(pal.text_hero), None)?;
-                draw_text(
-                    rt,
-                    &loss_str,
-                    &styles.mono_hero,
-                    &D2D_RECT_F {
-                        left: l_left - 4.0,
-                        top: 6.0,
-                        right: buttons_left - 8.0,
-                        bottom: 34.0,
-                    },
-                    &hero_fg,
-                );
-                l_left - 12.0
-            } else {
-                buttons_left - 8.0
-            }
-        } else {
-            buttons_left - 8.0
-        }
+        // Keep button cluster footprint comparable to the loss + delta cluster so title/badges do not shift.
+        buttons_left - 10.0
     } else if let Some(sess) = session {
         if let Some(last) = sess.points.last() {
             let mut right_edge = layout.top_bar.right;
@@ -1090,9 +1055,33 @@ unsafe fn paint_top_bar(
         layout.top_bar.right
     };
 
-    // Left side: session name + step badge, strictly bounded by `right_reserved`
-    let name_left = layout.top_bar.left + 15.0;
+    // Left side: status dot + optional switcher pill + session name + step badge
+    let mut name_left = layout.top_bar.left + 15.0;
     let title = session.map(|s| s.name.as_str()).unwrap_or("descend");
+
+    let mut sw_pill: Option<(D2D_RECT_F, String, SwitcherInfo)> = None;
+    if let Some(sw) = snap.switcher {
+        let show_pill = sw.multiple_running
+            || sw.bg_alert != BackgroundAlertKind::None
+            || top_bar_hovered;
+        if show_pill {
+            let text = match sw.index {
+                Some(i) => format!("{i}/{}", sw.total),
+                None => format!("{} live", sw.total),
+            };
+            let pw = measure_text_width(dwrite, &text, &styles.mono_tiny)? + 10.0;
+            if right_reserved - name_left > pw + 48.0 {
+                let pr = D2D_RECT_F {
+                    left: name_left,
+                    top: 12.0,
+                    right: name_left + pw,
+                    bottom: 28.0,
+                };
+                name_left = pr.right + 6.0;
+                sw_pill = Some((pr, text, sw));
+            }
+        }
+    }
 
     let step_badge = session.and_then(|s| {
         if s.current_step == 0 && s.total_steps.is_none() {
@@ -1105,12 +1094,14 @@ unsafe fn paint_top_bar(
     });
 
     let avail = (right_reserved - name_left).max(20.0);
+    let title_w = measure_text_width(dwrite, title, &styles.ui_title)?;
     let mut name_right = right_reserved;
+    let mut step_badge_draw: Option<(D2D_RECT_F, &str)> = None;
 
     if let Some(badge) = &step_badge {
         let bw = measure_text_width(dwrite, badge, &styles.mono_tiny)? + 10.0;
         if avail > bw + 56.0 {
-            let desired_nw = measure_text_width(dwrite, title, &styles.ui_title)?.min(avail - bw - 8.0);
+            let desired_nw = title_w.min(avail - bw - 8.0);
             let bx = name_left + desired_nw + 7.0;
             let badge_rect = D2D_RECT_F {
                 left: bx,
@@ -1118,30 +1109,115 @@ unsafe fn paint_top_bar(
                 right: bx + bw,
                 bottom: 28.0,
             };
-            let b_bg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_bg), None)?;
-            let b_fg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_fg), None)?;
+            name_right = bx - 4.0;
+            step_badge_draw = Some((badge_rect, badge.as_str()));
+        }
+    }
+
+    let rendered_title_right = (name_left + title_w).min(name_right).max(name_left + 12.0);
+    let title_hit_rect = snap.switcher.map(|_| D2D_RECT_F {
+        left: (layout.top_bar.left - 4.0).max(4.0),
+        top: 8.0,
+        right: (rendered_title_right + 5.0).min(right_reserved),
+        bottom: 32.0,
+    });
+
+    if let Some(tr) = title_hit_rect {
+        if snap.hover_pos.is_some_and(|(hx, hy)| point_in_rect(hx, hy, &tr)) {
+            let hov_bg = rt.CreateSolidColorBrush(&color_f(pal.btn_bg), None)?;
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: badge_rect,
-                    radiusX: 4.0,
-                    radiusY: 4.0,
+                    rect: tr,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
                 },
-                &b_bg,
+                &hov_bg,
             );
-            draw_text(
-                rt,
-                badge,
-                &styles.mono_tiny,
-                &D2D_RECT_F {
-                    left: badge_rect.left + 5.0,
-                    top: badge_rect.top,
-                    right: badge_rect.right - 3.0,
-                    bottom: badge_rect.bottom,
-                },
-                &b_fg,
-            );
-            name_right = bx - 4.0;
         }
+    }
+
+    let dot_center = Vector2::new(layout.top_bar.left + 5.0, 21.0);
+    let halo = rt.CreateSolidColorBrush(&rgba(dot_rgba[0], dot_rgba[1], dot_rgba[2], 0.25), None)?;
+    let core = rt.CreateSolidColorBrush(&color_f(dot_rgba), None)?;
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: dot_center,
+            radiusX: 5.0,
+            radiusY: 5.0,
+        },
+        &halo,
+    );
+    rt.FillEllipse(
+        &D2D1_ELLIPSE {
+            point: dot_center,
+            radiusX: 2.6,
+            radiusY: 2.6,
+        },
+        &core,
+    );
+
+    if let Some((pr, text, sw)) = sw_pill {
+        let (bg, fg, border) = match sw.bg_alert {
+            BackgroundAlertKind::Alerted => (pal.alert_pill_bg, pal.alert_pill_fg, None),
+            BackgroundAlertKind::Overfit => (
+                pal.overfit_pill_bg,
+                pal.overfit_pill_fg,
+                Some(pal.overfit_pill_border),
+            ),
+            BackgroundAlertKind::None if sw.multiple_running => {
+                (pal.btn_bg_active, pal.btn_fg_active, None)
+            }
+            BackgroundAlertKind::None => (pal.step_badge_bg, pal.step_badge_fg, None),
+        };
+        let p_bg = rt.CreateSolidColorBrush(&color_f(bg), None)?;
+        let p_fg = rt.CreateSolidColorBrush(&color_f(fg), None)?;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: pr,
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        rt.FillRoundedRectangle(&rr, &p_bg);
+        if let Some(bc) = border {
+            let p_border = rt.CreateSolidColorBrush(&color_f(bc), None)?;
+            rt.DrawRoundedRectangle(&rr, &p_border, 1.0, None);
+        }
+        draw_text(
+            rt,
+            &text,
+            &styles.mono_tiny,
+            &D2D_RECT_F {
+                left: pr.left + 5.0,
+                top: pr.top,
+                right: pr.right - 3.0,
+                bottom: pr.bottom,
+            },
+            &p_fg,
+        );
+    }
+
+    if let Some((badge_rect, badge)) = step_badge_draw {
+        let b_bg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_bg), None)?;
+        let b_fg = rt.CreateSolidColorBrush(&color_f(pal.step_badge_fg), None)?;
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: badge_rect,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &b_bg,
+        );
+        draw_text(
+            rt,
+            badge,
+            &styles.mono_tiny,
+            &D2D_RECT_F {
+                left: badge_rect.left + 5.0,
+                top: badge_rect.top,
+                right: badge_rect.right - 3.0,
+                bottom: badge_rect.bottom,
+            },
+            &b_fg,
+        );
     }
 
     let title_fg = rt.CreateSolidColorBrush(&color_f(pal.text_primary), None)?;
@@ -1158,7 +1234,7 @@ unsafe fn paint_top_bar(
         &title_fg,
     );
 
-    Ok(())
+    Ok(title_hit_rect)
 }
 
 unsafe fn paint_bottom_bar(
@@ -1742,7 +1818,7 @@ unsafe fn render_snap_to_wic_bitmap(
     };
     let rt: ID2D1RenderTarget = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
     rt.BeginDraw();
-    paint_hud(&rt, d2d, dwrite, styles, dip_size, snap)?;
+    let _ = paint_hud(&rt, d2d, dwrite, styles, dip_size, snap)?;
     rt.EndDraw(None, None)?;
     Ok(bitmap)
 }
@@ -1883,6 +1959,7 @@ unsafe fn render_theme_showcase(
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -1898,6 +1975,7 @@ unsafe fn render_theme_showcase(
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
@@ -1913,6 +1991,7 @@ unsafe fn render_theme_showcase(
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 80 * 2400,
             },
         ),
@@ -1928,6 +2007,7 @@ unsafe fn render_theme_showcase(
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 118 * 2400,
             },
         ),
@@ -2203,6 +2283,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2221,6 +2302,45 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                     util_pct: 98,
                     temp_c: 71,
                 }),
+                switcher: None,
+                now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            "theme_obsidian_multi_switcher.png",
+            RenderSnapshot {
+                session: Some(s_norm.clone()),
+                compare_session: None,
+                config: cfg_with(ThemeId::Obsidian),
+                hover_pos: Some((60.0, 20.0)),
+                is_window_hovered: true,
+                copied_feedback: false,
+                gpu_stats: None,
+                switcher: Some(SwitcherInfo {
+                    index: Some(1),
+                    total: 2,
+                    multiple_running: true,
+                    bg_alert: BackgroundAlertKind::Overfit,
+                }),
+                now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            "theme_obsidian_chart_hover.png",
+            RenderSnapshot {
+                session: Some(s_norm.clone()),
+                compare_session: None,
+                config: cfg_with(ThemeId::Obsidian),
+                hover_pos: Some((200.0, 110.0)),
+                is_window_hovered: true,
+                copied_feedback: false,
+                gpu_stats: None,
+                switcher: Some(SwitcherInfo {
+                    index: Some(1),
+                    total: 2,
+                    multiple_running: true,
+                    bg_alert: BackgroundAlertKind::None,
+                }),
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2234,6 +2354,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2247,6 +2368,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2260,6 +2382,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2277,6 +2400,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2290,6 +2414,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 is_window_hovered: false,
                 copied_feedback: false,
                 gpu_stats: None,
+                switcher: None,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
@@ -2445,5 +2570,16 @@ mod tests {
             assert_eq!(dib.len(), expected_dib_len);
             assert!(dib[40..].iter().any(|&b| b != 0));
         }
+    }
+
+    #[test]
+    fn hud_layout_in_top_bar_triggers_only_in_header() {
+        let layout = HudLayout::compute(384.0, 200.0, false);
+        assert!(layout.in_top_bar(60.0, 0.0));
+        assert!(layout.in_top_bar(340.0, 20.0));
+        assert!(layout.in_top_bar(200.0, 40.0));
+        assert!(!layout.in_top_bar(200.0, 41.0));
+        assert!(!layout.in_top_bar(200.0, 110.0));
+        assert!(layout.in_chart(200.0, 110.0));
     }
 }

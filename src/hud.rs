@@ -2,7 +2,8 @@ use crate::gpu::{GpuPoller, GpuStats};
 use crate::icon::{get_tray_icon, TrayIconKind};
 use crate::protocol::now_ms;
 use crate::renderer::{
-    copy_snapshot_to_clipboard, paint_hud, to_utf16_nul, ButtonAction, HudLayout, TextStyles,
+    copy_snapshot_to_clipboard, paint_hud, point_in_rect, to_utf16_nul, ButtonAction, HudLayout,
+    TextStyles,
 };
 use crate::server::spawn_server;
 use crate::store::{detect_overfit, AppState, SessionStatus};
@@ -14,7 +15,9 @@ use windows::Win32::Foundation::{
     GetLastError, D2DERR_RECREATE_TARGET, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT,
     RECT, WPARAM,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
@@ -44,8 +47,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_CONTROL,
-    MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
@@ -54,17 +57,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
     GWL_EXSTYLE, GWL_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOWPOS, WM_APP, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONUP,
-    WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    LWA_ALPHA, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOWPOS, WM_APP, WM_CAPTURECHANGED,
+    WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCPAINT, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
@@ -105,6 +109,9 @@ struct HudWindow {
     last_tray_kind: TrayIconKind,
     dirty_repaint: bool,
     copied_until_ms: Option<u64>,
+    title_hit_rect: Option<D2D_RECT_F>,
+    title_press_pos: Option<(i32, i32)>,
+    pressed_button: Option<ButtonAction>,
     gpu: GpuPoller,
     last_gpu_stats: Option<GpuStats>,
 }
@@ -177,6 +184,7 @@ pub fn run_hud(
             hInstance: instance.into(),
             hIcon: get_tray_icon(TrayIconKind::Idle),
             hIconSm: get_tray_icon(TrayIconKind::Idle),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
         };
@@ -224,6 +232,9 @@ pub fn run_hud(
             last_tray_kind: TrayIconKind::Idle,
             dirty_repaint: false,
             copied_until_ms: None,
+            title_hit_rect: None,
+            title_press_pos: None,
+            pressed_button: None,
             gpu,
             last_gpu_stats: init_gpu_stats,
         });
@@ -392,24 +403,86 @@ unsafe extern "system" fn wnd_proc(
                 (_, true, _, _) => HTTOP,
                 (_, _, true, _) => HTRIGHT,
                 (_, _, _, true) => HTBOTTOM,
-                _ => {
-                    let dip_x = pt.x as f32 / scale;
-                    let dip_y = pt.y as f32 / scale;
-                    let layout = HudLayout::compute(
-                        phys_w as f32 / scale,
-                        phys_h as f32 / scale,
-                        win.has_gpu_row(),
-                    );
-                    if layout.hit_button(dip_x, dip_y).is_some() || layout.in_chart(dip_x, dip_y) {
-                        HTCLIENT
-                    } else {
-                        HTCAPTION
-                    }
-                }
+                _ => HTCLIENT,
             };
             LRESULT(hit as isize)
         }
+        WM_SETCURSOR => {
+            let ht = (lparam.0 & 0xFFFF) as u32;
+            if ht == HTCLIENT {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                    let scale = win.dpi / 96.0;
+                    let dip_x = pt.x as f32 / scale;
+                    let dip_y = pt.y as f32 / scale;
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let layout = HudLayout::compute(
+                        (rc.right - rc.left) as f32 / scale,
+                        (rc.bottom - rc.top) as f32 / scale,
+                        win.has_gpu_row(),
+                    );
+                    let interactive = win.hit_title_switcher(dip_x, dip_y)
+                        || (layout.in_top_bar(dip_x, dip_y)
+                            && layout.hit_button(dip_x, dip_y).is_some());
+                    let cursor_id = if interactive { IDC_HAND } else { IDC_ARROW };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let px = (lparam.0 as i16) as i32;
+            let py = ((lparam.0 >> 16) as i16) as i32;
+            let scale = win.dpi / 96.0;
+            let dip_x = px as f32 / scale;
+            let dip_y = py as f32 / scale;
+            win.hover_pos = Some((dip_x, dip_y));
+            win.is_hovered = true;
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let layout = HudLayout::compute(
+                (rc.right - rc.left) as f32 / scale,
+                (rc.bottom - rc.top) as f32 / scale,
+                win.has_gpu_row(),
+            );
+            if layout.in_top_bar(dip_x, dip_y) {
+                if let Some(act) = layout.hit_button(dip_x, dip_y) {
+                    win.pressed_button = Some(act);
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+            }
+            if win.hit_title_switcher(dip_x, dip_y) {
+                win.title_press_pos = Some((px, py));
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
+            if !layout.in_chart(dip_x, dip_y) {
+                start_window_drag(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            win.title_press_pos = None;
+            win.pressed_button = None;
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
+            let px = (lparam.0 as i16) as i32;
+            let py = ((lparam.0 >> 16) as i16) as i32;
+            if let Some((sx, sy)) = win.title_press_pos {
+                if (px - sx).abs() >= 4 || (py - sy).abs() >= 4 {
+                    win.title_press_pos = None;
+                    let _ = ReleaseCapture();
+                    start_window_drag(hwnd);
+                    return LRESULT(0);
+                }
+            }
             if !win.tracking_mouse {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -421,8 +494,8 @@ unsafe extern "system" fn wnd_proc(
                 win.tracking_mouse = true;
             }
             let scale = win.dpi / 96.0;
-            let dip_x = (lparam.0 as i16) as f32 / scale;
-            let dip_y = ((lparam.0 >> 16) as i16) as f32 / scale;
+            let dip_x = px as f32 / scale;
+            let dip_y = py as f32 / scale;
             win.hover_pos = Some((dip_x, dip_y));
             win.is_hovered = true;
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -436,25 +509,31 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let px = (lparam.0 as i16) as i32;
+            let py = ((lparam.0 >> 16) as i16) as i32;
             let scale = win.dpi / 96.0;
-            let dip_x = (lparam.0 as i16) as f32 / scale;
-            let dip_y = ((lparam.0 >> 16) as i16) as f32 / scale;
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
-            let layout = HudLayout::compute(
-                (rc.right - rc.left) as f32 / scale,
-                (rc.bottom - rc.top) as f32 / scale,
-                win.has_gpu_row(),
-            );
-            if let Some(action) = layout.hit_button(dip_x, dip_y) {
-                win.handle_button(action);
-            } else if !layout.in_chart(dip_x, dip_y) {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    hwnd,
-                    WM_NCLBUTTONDOWN,
-                    Some(WPARAM(HTCAPTION as usize)),
-                    Some(LPARAM(0)),
+            let dip_x = px as f32 / scale;
+            let dip_y = py as f32 / scale;
+
+            if let Some(pressed) = win.pressed_button.take() {
+                let _ = ReleaseCapture();
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let layout = HudLayout::compute(
+                    (rc.right - rc.left) as f32 / scale,
+                    (rc.bottom - rc.top) as f32 / scale,
+                    win.has_gpu_row(),
                 );
+                if layout.in_top_bar(dip_x, dip_y) && layout.hit_button(dip_x, dip_y) == Some(pressed) {
+                    win.handle_button(pressed);
+                }
+                return LRESULT(0);
+            }
+
+            if win.title_press_pos.take().is_some() {
+                let _ = ReleaseCapture();
+                win.cycle_session();
+                return LRESULT(0);
             }
             LRESULT(0)
         }
@@ -471,6 +550,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_EXITSIZEMOVE => {
             win.save_window_geometry();
+            win.sync_hover_from_cursor();
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -574,7 +654,7 @@ impl HudWindow {
         rt.BeginDraw();
         let res = paint_hud(&rt, &self.d2d, &self.dwrite, &self.styles, (dip_w, dip_h), &snap);
         let end_res = rt.EndDraw(None, None);
-        res?;
+        self.title_hit_rect = res?;
         end_res?;
         Ok(())
     }
@@ -602,11 +682,37 @@ impl HudWindow {
     }
 
     unsafe fn handle_incoming_data(&mut self) {
-        let (auto_show, ctrl_action, tray_kind, tip) = {
+        let (auto_show, ctrl_action) = {
             let mut g = self.state.lock().unwrap();
             let auto_show = g.pending_auto_show;
             g.pending_auto_show = false;
             let ctrl = g.pending_control_action.take();
+            (auto_show, ctrl)
+        };
+
+        if let Some(act) = ctrl_action {
+            match act.as_str() {
+                "show" => self.set_visible(true),
+                "hide" => self.set_visible(false),
+                "toggle" => self.toggle_visibility(),
+                "quit" => {
+                    let _ = DestroyWindow(self.hwnd);
+                    return;
+                }
+                _ => {}
+            }
+        } else if auto_show {
+            self.set_visible(true);
+        }
+
+        self.refresh_tray_status();
+        self.dirty_repaint = true;
+        let _ = InvalidateRect(Some(self.hwnd), None, false);
+    }
+
+    unsafe fn refresh_tray_status(&mut self) {
+        let (tray_kind, tip) = {
+            let g = self.state.lock().unwrap();
             let kind = if g.any_alerted() {
                 TrayIconKind::Alert
             } else if g.any_running() {
@@ -628,23 +734,8 @@ impl HudWindow {
                 }
                 None => "descend".to_string(),
             };
-            (auto_show, ctrl, kind, tip)
+            (kind, tip)
         };
-
-        if let Some(act) = ctrl_action {
-            match act.as_str() {
-                "show" => self.set_visible(true),
-                "hide" => self.set_visible(false),
-                "toggle" => self.toggle_visibility(),
-                "quit" => {
-                    let _ = DestroyWindow(self.hwnd);
-                    return;
-                }
-                _ => {}
-            }
-        } else if auto_show {
-            self.set_visible(true);
-        }
 
         if tray_kind != self.last_tray_kind {
             self.last_tray_kind = tray_kind;
@@ -652,9 +743,41 @@ impl HudWindow {
         } else {
             update_tray_tip(self.hwnd, tray_kind, &tip);
         }
+    }
 
-        self.dirty_repaint = true;
+    fn hit_title_switcher(&self, dip_x: f32, dip_y: f32) -> bool {
+        self.title_hit_rect
+            .is_some_and(|r| point_in_rect(dip_x, dip_y, &r))
+    }
+
+    unsafe fn sync_hover_from_cursor(&mut self) {
+        let mut pt = POINT::default();
+        let mut rc = RECT::default();
+        if GetCursorPos(&mut pt).is_ok()
+            && ScreenToClient(self.hwnd, &mut pt).as_bool()
+            && GetClientRect(self.hwnd, &mut rc).is_ok()
+            && pt.x >= rc.left
+            && pt.x < rc.right
+            && pt.y >= rc.top
+            && pt.y < rc.bottom
+        {
+            let scale = (self.dpi / 96.0).max(0.5);
+            self.hover_pos = Some((pt.x as f32 / scale, pt.y as f32 / scale));
+            self.is_hovered = true;
+        } else {
+            self.hover_pos = None;
+            self.is_hovered = false;
+            self.tracking_mouse = false;
+        }
         let _ = InvalidateRect(Some(self.hwnd), None, false);
+    }
+
+    unsafe fn cycle_session(&mut self) {
+        let changed = self.state.lock().unwrap().cycle_active_session();
+        if changed {
+            self.refresh_tray_status();
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn on_timer(&mut self) {
@@ -1085,12 +1208,16 @@ impl HudWindow {
             }
             IDM_EXIT => {
                 let _ = DestroyWindow(self.hwnd);
+                return;
             }
             x if (IDM_SELECT_BASE..IDM_SELECT_BASE + 20).contains(&x) => {
                 let idx = (x - IDM_SELECT_BASE) as usize;
                 if let Some((id, ..)) = sessions_info.get(idx) {
-                    let mut g = self.state.lock().unwrap();
-                    g.active_id = Some(id.clone());
+                    {
+                        let mut g = self.state.lock().unwrap();
+                        g.active_id = Some(id.clone());
+                    }
+                    self.refresh_tray_status();
                     let _ = InvalidateRect(Some(self.hwnd), None, false);
                 }
             }
@@ -1130,7 +1257,20 @@ impl HudWindow {
             }
             _ => {}
         }
+        self.sync_hover_from_cursor();
     }
+}
+
+unsafe fn start_window_drag(hwnd: HWND) {
+    let mut spt = POINT::default();
+    let _ = GetCursorPos(&mut spt);
+    let lp = ((spt.x as i16 as u16) as isize) | (((spt.y as i16 as u16) as isize) << 16);
+    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+        hwnd,
+        WM_NCLBUTTONDOWN,
+        Some(WPARAM(HTCAPTION as usize)),
+        Some(LPARAM(lp)),
+    );
 }
 
 unsafe fn append_item(

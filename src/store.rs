@@ -147,6 +147,21 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundAlertKind {
+    None,
+    Overfit,
+    Alerted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwitcherInfo {
+    pub index: Option<usize>,
+    pub total: usize,
+    pub multiple_running: bool,
+    pub bg_alert: BackgroundAlertKind,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderSnapshot {
     pub session: Option<SessionState>,
@@ -156,6 +171,7 @@ pub struct RenderSnapshot {
     pub is_window_hovered: bool,
     pub copied_feedback: bool,
     pub gpu_stats: Option<crate::gpu::GpuStats>,
+    pub switcher: Option<SwitcherInfo>,
     pub now_ms: u64,
 }
 
@@ -239,8 +255,96 @@ impl AppState {
             is_window_hovered,
             copied_feedback: false,
             gpu_stats: None,
+            switcher: self.switcher_info(),
             now_ms: now_ms(),
         }
+    }
+
+    fn cycle_pool_ids(&self) -> (Vec<String>, bool) {
+        let oldest_running_start = self
+            .sessions
+            .iter()
+            .filter(|s| s.status == SessionStatus::Running)
+            .map(|s| s.started_at_ms)
+            .min();
+
+        let live: Vec<String> = self
+            .sessions
+            .iter()
+            .rev()
+            .filter(|s| {
+                s.status == SessionStatus::Running
+                    || (s.status == SessionStatus::Alerted
+                        && oldest_running_start.is_some_and(|t| s.updated_at_ms >= t))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+
+        if live.len() >= 2 {
+            return (live, true);
+        }
+
+        let recent: Vec<String> = self
+            .sessions
+            .iter()
+            .rev()
+            .take(10)
+            .map(|s| s.id.clone())
+            .collect();
+        (recent, false)
+    }
+
+    pub fn switcher_info(&self) -> Option<SwitcherInfo> {
+        let (pool, multiple_running) = self.cycle_pool_ids();
+        if pool.len() < 2 {
+            return None;
+        }
+        let index = self
+            .active_id
+            .as_deref()
+            .and_then(|aid| pool.iter().position(|id| id == aid))
+            .map(|pos| pos + 1);
+
+        let mut bg_alert = BackgroundAlertKind::None;
+        for id in &pool {
+            if self.active_id.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let Some(s) = self.sessions.iter().find(|s| &s.id == id) else {
+                continue;
+            };
+            if s.status == SessionStatus::Alerted {
+                bg_alert = BackgroundAlertKind::Alerted;
+                break;
+            }
+            if s.status == SessionStatus::Running && detect_overfit(s).is_some() {
+                bg_alert = BackgroundAlertKind::Overfit;
+            }
+        }
+
+        Some(SwitcherInfo {
+            index,
+            total: pool.len(),
+            multiple_running,
+            bg_alert,
+        })
+    }
+
+    pub fn cycle_active_session(&mut self) -> bool {
+        let (pool, _) = self.cycle_pool_ids();
+        if pool.len() < 2 {
+            return false;
+        }
+        let next = match self
+            .active_id
+            .as_deref()
+            .and_then(|aid| pool.iter().position(|id| id == aid))
+        {
+            Some(pos) => pool[(pos + 1) % pool.len()].clone(),
+            None => pool[0].clone(),
+        };
+        self.active_id = Some(next);
+        true
     }
 
     pub fn apply_event(&mut self, ev: &WireEvent, from_replay: bool) {
@@ -1253,5 +1357,121 @@ mod tests {
         assert_eq!(sess.points.len(), 3);
         assert_eq!(sess.eval_points.len(), 1);
         assert_eq!(sess.current_step, 3);
+    }
+
+    #[test]
+    fn switcher_cycles_running_sessions_and_detects_background_alerts() {
+        let mut st = AppState::in_memory();
+        st.apply_event(
+            &WireEvent::Start {
+                id: "s1".into(),
+                name: "run-a".into(),
+                cwd: None,
+                cmd: None,
+                ts_ms: 1000,
+            },
+            false,
+        );
+        st.apply_event(
+            &WireEvent::Start {
+                id: "s2".into(),
+                name: "run-b".into(),
+                cwd: None,
+                cmd: None,
+                ts_ms: 2000,
+            },
+            false,
+        );
+
+        let info = st.switcher_info().expect("two running sessions");
+        assert!(info.multiple_running);
+        assert_eq!(info.total, 2);
+        assert_eq!(info.index, Some(1));
+        assert_eq!(info.bg_alert, BackgroundAlertKind::None);
+
+        assert!(st.cycle_active_session());
+        assert_eq!(st.active_id.as_deref(), Some("s1"));
+        assert!(st.cycle_active_session());
+        assert_eq!(st.active_id.as_deref(), Some("s2"));
+
+        // Overfit on background running session s1 while viewing s2
+        for (i, &(loss, eval_opt)) in [
+            (2.0, Some(2.1)),
+            (1.5, Some(1.55)),
+            (1.2, Some(1.62)),
+            (1.0, Some(1.75)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let step = (i as u64 + 1) * 10;
+            let ts = 2100 + step * 10;
+            st.apply_event(
+                &WireEvent::Metric {
+                    id: "s1".into(),
+                    step: Some(step),
+                    total_steps: Some(50),
+                    epoch: None,
+                    loss: Some(loss),
+                    eval_loss: eval_opt,
+                    lr: None,
+                    grad_norm: None,
+                    ts_ms: ts,
+                },
+                false,
+            );
+        }
+        let info = st.switcher_info().unwrap();
+        assert_eq!(info.bg_alert, BackgroundAlertKind::Overfit);
+
+        // Alert (NaN) on s1 keeps s1 in live pool and elevates bg_alert to Alerted
+        st.apply_event(
+            &WireEvent::Alert {
+                id: "s1".into(),
+                kind: "nan".into(),
+                message: "NaN detected".into(),
+                ts_ms: 3000,
+            },
+            false,
+        );
+        let info = st.switcher_info().unwrap();
+        assert_eq!(info.total, 2);
+        assert_eq!(info.bg_alert, BackgroundAlertKind::Alerted);
+
+        assert!(st.cycle_active_session());
+        assert_eq!(st.active_id.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn switcher_cycles_recent_history_when_single_or_idle() {
+        let mut st = AppState::in_memory();
+        for (id, ts) in [("h1", 1000), ("h2", 2000)] {
+            st.apply_event(
+                &WireEvent::Start {
+                    id: id.into(),
+                    name: id.into(),
+                    cwd: None,
+                    cmd: None,
+                    ts_ms: ts,
+                },
+                false,
+            );
+            st.apply_event(
+                &WireEvent::Finish {
+                    id: id.into(),
+                    exit_code: Some(0),
+                    ts_ms: ts + 500,
+                },
+                false,
+            );
+        }
+        let info = st.switcher_info().expect("two recent sessions");
+        assert!(!info.multiple_running);
+        assert_eq!(info.total, 2);
+        assert_eq!(info.index, Some(1));
+        assert!(st.cycle_active_session());
+        assert_eq!(st.active_id.as_deref(), Some("h1"));
+        assert!(st.cycle_active_session());
+        assert_eq!(st.active_id.as_deref(), Some("h2"));
     }
 }
