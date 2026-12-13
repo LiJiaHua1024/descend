@@ -49,7 +49,7 @@ descend demo --nan
 
 - `Ctrl+Shift+L` toggles the overlay window globally.
 - Left-clicking the tray icon shows or hides the overlay.
-- Right-clicking the tray icon opens options for Always on Top, Click-Through, Auto-Show on New Run, Auto-Trim Warmup Spike, Logarithmic Y-Axis, Theme and Backdrop selection, switching or pinning recent sessions, Start with Windows, and Exit.
+- Right-clicking the tray icon or overlay opens options for Always on Top, Click-Through, Auto-Show on New Run, Auto-Trim Warmup Spike, Logarithmic Y-Axis, local NVIDIA GPU telemetry (`Show GPU Stats`), one-click clipboard capture (`Copy Screenshot`), Theme and Backdrop selection, switching or pinning recent sessions, Start with Windows, and Exit.
 - Hovering the top-right corner of the overlay reveals quick toggles for Auto-Trim, Log Scale, Pin, and Hide.
 
 ## Building

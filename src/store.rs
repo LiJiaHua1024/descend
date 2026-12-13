@@ -22,6 +22,7 @@ pub struct HudConfig {
     pub auto_trim: bool,
     pub log_scale: bool,
     pub visible: bool,
+    pub show_gpu_stats: bool,
     pub theme: ThemeId,
     pub backdrop: BackdropMode,
 }
@@ -39,6 +40,7 @@ impl Default for HudConfig {
             auto_trim: true,
             log_scale: false,
             visible: true,
+            show_gpu_stats: true,
             theme: ThemeId::Obsidian,
             backdrop: BackdropMode::Solid,
         }
@@ -153,6 +155,7 @@ pub struct RenderSnapshot {
     pub hover_pos: Option<(f32, f32)>,
     pub is_window_hovered: bool,
     pub copied_feedback: bool,
+    pub gpu_stats: Option<crate::gpu::GpuStats>,
     pub now_ms: u64,
 }
 
@@ -235,6 +238,7 @@ impl AppState {
             hover_pos,
             is_window_hovered,
             copied_feedback: false,
+            gpu_stats: None,
             now_ms: now_ms(),
         }
     }

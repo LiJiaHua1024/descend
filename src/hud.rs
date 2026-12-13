@@ -1,3 +1,4 @@
+use crate::gpu::{GpuPoller, GpuStats};
 use crate::icon::{get_tray_icon, TrayIconKind};
 use crate::protocol::now_ms;
 use crate::renderer::{
@@ -82,6 +83,7 @@ const IDM_LOG_SCALE: u32 = 1006;
 const IDM_AUTOSTART: u32 = 1007;
 const IDM_CLEAR_COMPARE: u32 = 1008;
 const IDM_COPY_SCREENSHOT: u32 = 1009;
+const IDM_SHOW_GPU: u32 = 1010;
 const IDM_EXIT: u32 = 1099;
 const IDM_SELECT_BASE: u32 = 2000;
 const IDM_COMPARE_BASE: u32 = 3000;
@@ -103,6 +105,8 @@ struct HudWindow {
     last_tray_kind: TrayIconKind,
     dirty_repaint: bool,
     copied_until_ms: Option<u64>,
+    gpu: GpuPoller,
+    last_gpu_stats: Option<GpuStats>,
 }
 
 pub fn detach_if_standalone_console() {
@@ -178,7 +182,7 @@ pub fn run_hud(
         };
         RegisterClassExW(&wc);
 
-        let (init_x, init_y, init_w, init_h, init_top, init_ct, init_vis) = {
+        let (init_x, init_y, init_w, init_h, init_top, init_ct, init_vis, init_gpu) = {
             let g = state.lock().unwrap();
             let w = g.config.width.max(280);
             let h = g.config.height.max(150);
@@ -190,6 +194,7 @@ pub fn run_hud(
                 g.config.always_on_top,
                 g.config.click_through,
                 g.config.visible,
+                g.config.show_gpu_stats,
             )
         };
 
@@ -200,6 +205,9 @@ pub fn run_hud(
         if init_ct {
             ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
         }
+
+        let gpu = GpuPoller::start(init_gpu && init_vis);
+        let init_gpu_stats = gpu.latest();
 
         let mut win = Box::new(HudWindow {
             hwnd: HWND::default(),
@@ -216,6 +224,8 @@ pub fn run_hud(
             last_tray_kind: TrayIconKind::Idle,
             dirty_repaint: false,
             copied_until_ms: None,
+            gpu,
+            last_gpu_stats: init_gpu_stats,
         });
 
         let raw_ptr = &mut *win as *mut HudWindow as *const core::ffi::c_void;
@@ -385,7 +395,11 @@ unsafe extern "system" fn wnd_proc(
                 _ => {
                     let dip_x = pt.x as f32 / scale;
                     let dip_y = pt.y as f32 / scale;
-                    let layout = HudLayout::compute(phys_w as f32 / scale, phys_h as f32 / scale);
+                    let layout = HudLayout::compute(
+                        phys_w as f32 / scale,
+                        phys_h as f32 / scale,
+                        win.has_gpu_row(),
+                    );
                     if layout.hit_button(dip_x, dip_y).is_some() || layout.in_chart(dip_x, dip_y) {
                         HTCLIENT
                     } else {
@@ -427,7 +441,11 @@ unsafe extern "system" fn wnd_proc(
             let dip_y = ((lparam.0 >> 16) as i16) as f32 / scale;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let layout = HudLayout::compute((rc.right - rc.left) as f32 / scale, (rc.bottom - rc.top) as f32 / scale);
+            let layout = HudLayout::compute(
+                (rc.right - rc.left) as f32 / scale,
+                (rc.bottom - rc.top) as f32 / scale,
+                win.has_gpu_row(),
+            );
             if let Some(action) = layout.hit_button(dip_x, dip_y) {
                 win.handle_button(action);
             } else if !layout.in_chart(dip_x, dip_y) {
@@ -543,11 +561,14 @@ impl HudWindow {
         let dip_w = phys_w as f32 / scale;
         let dip_h = phys_h as f32 / scale;
 
+        let gpu_now = self.current_gpu_stats();
+        self.last_gpu_stats = gpu_now;
         let mut snap = {
             let g = self.state.lock().unwrap();
             g.snapshot(self.hover_pos, self.is_hovered)
         };
         snap.copied_feedback = self.copied_until_ms.is_some_and(|t| snap.now_ms < t);
+        snap.gpu_stats = gpu_now;
 
         let rt: ID2D1RenderTarget = self.rt.as_ref().unwrap().cast()?;
         rt.BeginDraw();
@@ -642,6 +663,11 @@ impl HudWindow {
             g.any_running()
         };
         let mut need_repaint = running || self.dirty_repaint;
+        let gpu_now = self.current_gpu_stats();
+        if gpu_now != self.last_gpu_stats {
+            self.last_gpu_stats = gpu_now;
+            need_repaint = true;
+        }
         if let Some(until) = self.copied_until_ms {
             if now_ms() >= until {
                 self.copied_until_ms = None;
@@ -655,10 +681,15 @@ impl HudWindow {
     }
 
     unsafe fn set_visible(&mut self, vis: bool) {
-        {
+        let show_gpu = {
             let mut g = self.state.lock().unwrap();
             g.config.visible = vis;
             g.save_config();
+            g.config.show_gpu_stats
+        };
+        self.gpu.set_enabled(vis && show_gpu);
+        if !vis {
+            self.last_gpu_stats = None;
         }
         if vis {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -690,10 +721,11 @@ impl HudWindow {
         let scale = (self.dpi / 96.0).max(0.5);
         let dip_w = ((rc.right - rc.left).max(1) as f32) / scale;
         let dip_h = ((rc.bottom - rc.top).max(1) as f32) / scale;
-        let snap = {
+        let mut snap = {
             let g = self.state.lock().unwrap();
             g.snapshot(None, false)
         };
+        snap.gpu_stats = self.current_gpu_stats();
         if copy_snapshot_to_clipboard(
             self.hwnd,
             &self.d2d,
@@ -833,6 +865,19 @@ impl HudWindow {
         self.apply_appearance(true);
     }
 
+    fn current_gpu_stats(&self) -> Option<GpuStats> {
+        let enabled = self.state.lock().unwrap().config.show_gpu_stats;
+        if enabled {
+            self.gpu.latest()
+        } else {
+            None
+        }
+    }
+
+    fn has_gpu_row(&self) -> bool {
+        self.last_gpu_stats.is_some() && self.state.lock().unwrap().config.show_gpu_stats
+    }
+
     unsafe fn save_window_geometry(&mut self) {
         let mut rc = RECT::default();
         if GetWindowRect(self.hwnd, &mut rc).is_ok() {
@@ -847,7 +892,7 @@ impl HudWindow {
     }
 
     unsafe fn show_context_menu(&mut self) {
-        let (vis, top, ct, auto_pop, trim, log, cur_theme, cur_backdrop, sessions_info, active_id, compare_id) = {
+        let (vis, top, ct, auto_pop, trim, log, show_gpu, cur_theme, cur_backdrop, sessions_info, active_id, compare_id) = {
             let g = self.state.lock().unwrap();
             let list: Vec<(String, String, Option<f64>, SessionStatus)> = g
                 .sessions
@@ -870,6 +915,7 @@ impl HudWindow {
                 g.config.auto_popup,
                 g.config.auto_trim,
                 g.config.log_scale,
+                g.config.show_gpu_stats,
                 g.config.theme,
                 g.config.backdrop,
                 list,
@@ -920,6 +966,7 @@ impl HudWindow {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         append_item(menu, IDM_AUTO_TRIM, "Auto-Trim Warmup Spike", trim, false);
         append_item(menu, IDM_LOG_SCALE, "Logarithmic Y-Axis", log, false);
+        append_item(menu, IDM_SHOW_GPU, "Show GPU Stats", show_gpu, false);
         append_item(menu, IDM_COPY_SCREENSHOT, "Copy Screenshot", false, false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
@@ -1010,6 +1057,19 @@ impl HudWindow {
                 let mut g = self.state.lock().unwrap();
                 g.config.log_scale = !g.config.log_scale;
                 g.save_config();
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            IDM_SHOW_GPU => {
+                let (next_gpu, vis) = {
+                    let mut g = self.state.lock().unwrap();
+                    g.config.show_gpu_stats = !g.config.show_gpu_stats;
+                    g.save_config();
+                    (g.config.show_gpu_stats, g.config.visible)
+                };
+                self.gpu.set_enabled(next_gpu && vis);
+                if !next_gpu {
+                    self.last_gpu_stats = None;
+                }
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
             IDM_AUTOSTART => {

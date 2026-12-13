@@ -2,6 +2,8 @@ mod client;
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod gpu;
+#[cfg(windows)]
 mod hud;
 #[cfg(windows)]
 mod icon;

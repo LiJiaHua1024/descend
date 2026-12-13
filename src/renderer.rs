@@ -63,13 +63,15 @@ pub struct HudLayout {
     pub chart_card: D2D_RECT_F,
     pub plot_area: D2D_RECT_F,
     pub bottom_bar: D2D_RECT_F,
+    pub gpu_row: Option<D2D_RECT_F>,
     pub buttons: [(ButtonAction, D2D_RECT_F); 4],
 }
 
 impl HudLayout {
-    pub fn compute(width: f32, height: f32) -> Self {
+    pub fn compute(width: f32, height: f32, has_gpu_row: bool) -> Self {
         let w = width.max(240.0);
         let h = height.max(130.0);
+        let footer_reserve = if has_gpu_row { 48.0 } else { 32.0 };
 
         let top_bar = D2D_RECT_F {
             left: 12.0,
@@ -81,7 +83,7 @@ impl HudLayout {
             left: 12.0,
             top: 38.0,
             right: w - 12.0,
-            bottom: (h - 32.0).max(60.0),
+            bottom: (h - footer_reserve).max(60.0),
         };
         let plot_area = D2D_RECT_F {
             left: chart_card.left + 10.0,
@@ -89,11 +91,21 @@ impl HudLayout {
             right: (chart_card.right - 10.0).max(chart_card.left + 30.0),
             bottom: (chart_card.bottom - 10.0).max(chart_card.top + 24.0),
         };
+        let gpu_row = if has_gpu_row {
+            Some(D2D_RECT_F {
+                left: 12.0,
+                top: (h - 20.0).max(chart_card.bottom + 20.0),
+                right: w - 12.0,
+                bottom: h - 3.0,
+            })
+        } else {
+            None
+        };
         let bottom_bar = D2D_RECT_F {
             left: 12.0,
             top: chart_card.bottom,
             right: w - 12.0,
-            bottom: h,
+            bottom: gpu_row.map_or(h, |r| r.top),
         };
 
         let btn_size = 20.0;
@@ -127,6 +139,7 @@ impl HudLayout {
             chart_card,
             plot_area,
             bottom_bar,
+            gpu_row,
             buttons,
         }
     }
@@ -267,7 +280,8 @@ pub fn paint_hud(
     snap: &RenderSnapshot,
 ) -> windows::core::Result<()> {
     unsafe {
-        let layout = HudLayout::compute(size.0, size.1);
+        let has_gpu_row = snap.config.show_gpu_stats && snap.gpu_stats.is_some();
+        let layout = HudLayout::compute(size.0, size.1, has_gpu_row);
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
         let pal = palette(snap.config.theme);
@@ -890,6 +904,7 @@ pub fn paint_hud(
         // ============================================================
         paint_top_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
         paint_bottom_bar(rt, dwrite, styles, &layout, snap, overfit, &pal)?;
+        paint_gpu_row(rt, dwrite, styles, &layout, snap, &pal)?;
 
         Ok(())
     }
@@ -1442,6 +1457,139 @@ unsafe fn paint_bottom_bar(
     Ok(())
 }
 
+unsafe fn paint_gpu_row(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    styles: &TextStyles,
+    layout: &HudLayout,
+    snap: &RenderSnapshot,
+    pal: &ThemePalette,
+) -> windows::core::Result<()> {
+    let Some(gpu_rect) = layout.gpu_row else {
+        return Ok(());
+    };
+    let Some(gpu) = snap.gpu_stats else {
+        return Ok(());
+    };
+
+    let sep = rt.CreateSolidColorBrush(
+        &rgba(pal.chart_border[0], pal.chart_border[1], pal.chart_border[2], 0.55),
+        None,
+    )?;
+    rt.DrawLine(
+        Vector2::new(gpu_rect.left, gpu_rect.top),
+        Vector2::new(gpu_rect.right, gpu_rect.top),
+        &sep,
+        0.5,
+        None,
+    );
+
+    let vram_ratio = if gpu.vram_total_gb > 0.0 {
+        (gpu.vram_used_gb / gpu.vram_total_gb).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let vram_hot = vram_ratio >= 0.92;
+    let temp_hot = gpu.temp_c >= 82;
+
+    let bar_w = 50.0f32;
+    let bar_h = 4.0f32;
+    let bar_y = ((gpu_rect.top + gpu_rect.bottom) * 0.5) - (bar_h * 0.5) + 0.5;
+    let bar_left = gpu_rect.right - bar_w;
+
+    let track_bg = rt.CreateSolidColorBrush(&color_f(pal.progress_track), None)?;
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: bar_left,
+                top: bar_y,
+                right: gpu_rect.right,
+                bottom: bar_y + bar_h,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        },
+        &track_bg,
+    );
+    let fill_w = (bar_w * vram_ratio).max(if gpu.vram_used_gb > 0.0 { 2.0 } else { 0.0 });
+    if fill_w > 0.0 {
+        let fill_col = if vram_hot {
+            pal.status_warn
+        } else {
+            pal.curve_end
+        };
+        let fill_brush = rt.CreateSolidColorBrush(&color_f(fill_col), None)?;
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bar_left,
+                    top: bar_y,
+                    right: (bar_left + fill_w).min(gpu_rect.right),
+                    bottom: bar_y + bar_h,
+                },
+                radiusX: 2.0,
+                radiusY: 2.0,
+            },
+            &fill_brush,
+        );
+    }
+
+    let lbl_brush = rt.CreateSolidColorBrush(&color_f(pal.text_muted), None)?;
+    let val_brush = rt.CreateSolidColorBrush(&color_f(pal.text_secondary), None)?;
+    let warn_brush = rt.CreateSolidColorBrush(&color_f(pal.status_warn), None)?;
+
+    let vram_str = gpu.format_vram();
+    let util_str = format!("{}%", gpu.util_pct);
+    let temp_str = format!("{}°C", gpu.temp_c);
+
+    let items: [(&str, String, bool); 3] = [
+        ("vram", vram_str, vram_hot),
+        ("gpu", util_str, false),
+        ("temp", temp_str, temp_hot),
+    ];
+
+    let mut cx = gpu_rect.left;
+    let max_x = bar_left - 8.0;
+    let text_top = gpu_rect.top + 1.0;
+    let text_bottom = gpu_rect.bottom;
+
+    for (lbl, val, is_hot) in items {
+        let lw = measure_text_width(dwrite, lbl, &styles.mono_tiny)?;
+        let vw = measure_text_width(dwrite, &val, &styles.mono_tiny)?;
+        let needed = lw + 4.0 + vw;
+        if cx + needed > max_x {
+            break;
+        }
+        draw_text(
+            rt,
+            lbl,
+            &styles.mono_tiny,
+            &D2D_RECT_F {
+                left: cx,
+                top: text_top,
+                right: cx + lw + 2.0,
+                bottom: text_bottom,
+            },
+            &lbl_brush,
+        );
+        draw_text(
+            rt,
+            &val,
+            &styles.mono_tiny,
+            &D2D_RECT_F {
+                left: cx + lw + 4.0,
+                top: text_top,
+                right: cx + needed + 2.0,
+                bottom: text_bottom,
+            },
+            if is_hot { &warn_brush } else { &val_brush },
+        );
+        cx += needed + 12.0;
+    }
+
+    Ok(())
+}
+
 unsafe fn draw_button_glyph(
     rt: &ID2D1RenderTarget,
     action: ButtonAction,
@@ -1734,6 +1882,7 @@ unsafe fn render_theme_showcase(
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -1748,6 +1897,7 @@ unsafe fn render_theme_showcase(
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
@@ -1762,6 +1912,7 @@ unsafe fn render_theme_showcase(
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 80 * 2400,
             },
         ),
@@ -1776,6 +1927,7 @@ unsafe fn render_theme_showcase(
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 118 * 2400,
             },
         ),
@@ -2050,6 +2202,25 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
+                now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            "theme_obsidian_gpu.png",
+            RenderSnapshot {
+                session: Some(s_norm.clone()),
+                compare_session: None,
+                config: cfg_with(ThemeId::Obsidian),
+                hover_pos: None,
+                is_window_hovered: false,
+                copied_feedback: false,
+                gpu_stats: Some(crate::gpu::GpuStats {
+                    vram_used_gb: 19.4,
+                    vram_total_gb: 24.0,
+                    util_pct: 98,
+                    temp_c: 71,
+                }),
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2062,6 +2233,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2074,6 +2246,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2086,6 +2259,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2102,6 +2276,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2114,6 +2289,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 hover_pos: None,
                 is_window_hovered: false,
                 copied_feedback: false,
+                gpu_stats: None,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
