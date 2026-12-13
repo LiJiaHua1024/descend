@@ -3,10 +3,10 @@ use crate::store::{
     nice_ticks, unmap_y_val, LossPoint, OverfitWarning, RenderSnapshot, SessionState, SessionStatus,
 };
 use crate::theme::{color_f, palette, BackdropMode, GridStyle, ThemeId, ThemePalette};
-use std::mem::ManuallyDrop;
+use std::mem::{size_of, ManuallyDrop};
 use std::path::Path;
 use windows::core::{w, Interface, PCWSTR};
-use windows::Win32::Foundation::GENERIC_WRITE;
+use windows::Win32::Foundation::{GlobalFree, GENERIC_WRITE, HANDLE, HGLOBAL, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
@@ -30,13 +30,21 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, IWICBitmap,
     IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    STATFLAG_NONAME, STATSTG,
 };
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_DIB;
 use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1156,11 +1164,26 @@ unsafe fn paint_bottom_bar(
             &D2D_RECT_F {
                 left: layout.bottom_bar.left,
                 top: layout.bottom_bar.top + 4.0,
-                right: layout.bottom_bar.right,
+                right: layout.bottom_bar.right - if snap.copied_feedback { 56.0 } else { 0.0 },
                 bottom: layout.bottom_bar.bottom - 2.0,
             },
             &muted,
         );
+        if snap.copied_feedback {
+            let fg = rt.CreateSolidColorBrush(&color_f(pal.delta_down_fg), None)?;
+            draw_text(
+                rt,
+                "copied",
+                &styles.mono_right,
+                &D2D_RECT_F {
+                    left: layout.bottom_bar.right - 56.0,
+                    top: layout.bottom_bar.top + 4.0,
+                    right: layout.bottom_bar.right,
+                    bottom: layout.bottom_bar.bottom - 2.0,
+                },
+                &fg,
+            );
+        }
         return Ok(());
     };
 
@@ -1231,7 +1254,9 @@ unsafe fn paint_bottom_bar(
     let row_bottom = layout.bottom_bar.bottom - 2.0;
 
     // Right-most status / ETA / warning pill
-    let right_text = if sess.status == SessionStatus::Alerted {
+    let right_text = if snap.copied_feedback {
+        "copied".to_string()
+    } else if sess.status == SessionStatus::Alerted {
         "NaN / Inf".to_string()
     } else if let Some(warn) = overfit {
         format!("overfit? +{:.0}%", warn.rise_pct)
@@ -1253,10 +1278,39 @@ unsafe fn paint_bottom_bar(
     };
 
     let right_w = measure_text_width(dwrite, &right_text, &styles.mono_right)?;
-    let has_pill = sess.status == SessionStatus::Alerted || overfit.is_some();
+    let has_pill = snap.copied_feedback || sess.status == SessionStatus::Alerted || overfit.is_some();
     let pill_w = right_w + 12.0;
 
-    if sess.status == SessionStatus::Alerted {
+    if snap.copied_feedback {
+        let pill_r = D2D_RECT_F {
+            left: layout.bottom_bar.right - pill_w,
+            top: row_top + 2.0,
+            right: layout.bottom_bar.right,
+            bottom: row_bottom - 2.0,
+        };
+        let cbg = rt.CreateSolidColorBrush(&color_f(pal.delta_down_bg), None)?;
+        let cfg = rt.CreateSolidColorBrush(&color_f(pal.delta_down_fg), None)?;
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: pill_r,
+                radiusX: 4.0,
+                radiusY: 4.0,
+            },
+            &cbg,
+        );
+        draw_text(
+            rt,
+            &right_text,
+            &styles.mono_right,
+            &D2D_RECT_F {
+                left: pill_r.left + 2.0,
+                top: pill_r.top,
+                right: pill_r.right - 6.0,
+                bottom: pill_r.bottom,
+            },
+            &cfg,
+        );
+    } else if sess.status == SessionStatus::Alerted {
         let pill_r = D2D_RECT_F {
             left: layout.bottom_bar.right - pill_w,
             top: row_top + 2.0,
@@ -1679,6 +1733,7 @@ unsafe fn render_theme_showcase(
                 config: cfg_solid(ThemeId::Obsidian),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -1692,6 +1747,7 @@ unsafe fn render_theme_showcase(
                 config: cfg_solid(ThemeId::PaperLight),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
@@ -1705,6 +1761,7 @@ unsafe fn render_theme_showcase(
                 config: cfg_solid(ThemeId::Phosphor),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 80 * 2400,
             },
         ),
@@ -1718,6 +1775,7 @@ unsafe fn render_theme_showcase(
                 config: cfg_solid(ThemeId::VelvetDusk),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 118 * 2400,
             },
         ),
@@ -1991,6 +2049,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 config: cfg_with(ThemeId::Obsidian),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2002,6 +2061,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 config: cfg_with(ThemeId::PaperLight),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2013,6 +2073,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 config: cfg_with(ThemeId::Phosphor),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2024,6 +2085,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 config: cfg_with(ThemeId::VelvetDusk),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2039,6 +2101,7 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 },
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 96 * 2400,
             },
         ),
@@ -2050,8 +2113,161 @@ fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
                 config: cfg_with(ThemeId::PaperLight),
                 hover_pos: None,
                 is_window_hovered: false,
+                copied_feedback: false,
                 now_ms: 1000 + 110 * 2400,
             },
         ),
     ]
+}
+
+pub fn render_snapshot_clipboard_images(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    styles: &TextStyles,
+    dip_size: (f32, f32),
+    snap: &RenderSnapshot,
+) -> Result<(Vec<u8>, Vec<u8>), Box<dyn std::error::Error>> {
+    let mut clean_snap = snap.clone();
+    clean_snap.hover_pos = None;
+    clean_snap.is_window_hovered = false;
+    clean_snap.copied_feedback = false;
+    clean_snap.config.backdrop = BackdropMode::Solid;
+
+    let scale = 2.0f32;
+    let px_w = (dip_size.0 * scale).round().max(1.0) as u32;
+    let px_h = (dip_size.1 * scale).round().max(1.0) as u32;
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let bitmap = render_snap_to_wic_bitmap(d2d, dwrite, &wic, styles, dip_size, scale, &clean_snap)?;
+
+        // Encode PNG to an in-memory IStream
+        let istream = CreateStreamOnHGlobal(HGLOBAL::default(), true)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&istream, WICBitmapEncoderNoCache)?;
+        let mut frame = None;
+        let mut opts = None;
+        encoder.CreateNewFrame(&mut frame, &mut opts)?;
+        let frame = frame.ok_or("no PNG frame")?;
+        frame.Initialize(None)?;
+        frame.SetSize(px_w, px_h)?;
+        let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+        frame.SetPixelFormat(&mut fmt)?;
+        frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+
+        let mut stat = STATSTG::default();
+        istream.Stat(&mut stat, STATFLAG_NONAME)?;
+        let png_len = stat.cbSize as usize;
+        let hglobal = GetHGlobalFromStream(&istream)?;
+        let png_ptr = GlobalLock(hglobal);
+        if png_ptr.is_null() {
+            return Err("GlobalLock failed reading encoded PNG".into());
+        }
+        let png_bytes = std::slice::from_raw_parts(png_ptr as *const u8, png_len).to_vec();
+        let _ = GlobalUnlock(hglobal);
+
+        // Build bottom-up 32bpp CF_DIB
+        let stride = (px_w * 4) as usize;
+        let mut top_down = vec![0u8; stride * px_h as usize];
+        bitmap.CopyPixels(std::ptr::null(), stride as u32, &mut top_down)?;
+
+        let hdr = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: px_w as i32,
+            biHeight: px_h as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: top_down.len() as u32,
+            ..Default::default()
+        };
+        let hdr_bytes = std::slice::from_raw_parts(
+            &hdr as *const BITMAPINFOHEADER as *const u8,
+            size_of::<BITMAPINFOHEADER>(),
+        );
+        let mut dib_bytes = Vec::with_capacity(hdr_bytes.len() + top_down.len());
+        dib_bytes.extend_from_slice(hdr_bytes);
+        for y in (0..px_h as usize).rev() {
+            dib_bytes.extend_from_slice(&top_down[y * stride..(y + 1) * stride]);
+        }
+
+        Ok((png_bytes, dib_bytes))
+    }
+}
+
+unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        let _ = GlobalFree(Some(hmem));
+        return Err("GlobalLock failed for clipboard buffer".into());
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+    let _ = GlobalUnlock(hmem);
+    if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
+        let _ = GlobalFree(Some(hmem));
+        return Err("SetClipboardData failed".into());
+    }
+    Ok(())
+}
+
+pub fn copy_snapshot_to_clipboard(
+    hwnd: HWND,
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    styles: &TextStyles,
+    dip_size: (f32, f32),
+    snap: &RenderSnapshot,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (png_bytes, dib_bytes) =
+        render_snapshot_clipboard_images(d2d, dwrite, styles, dip_size, snap)?;
+    unsafe {
+        OpenClipboard(Some(hwnd))?;
+        let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+            EmptyClipboard()?;
+            set_clipboard_bytes(CF_DIB.0 as u32, &dib_bytes)?;
+            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+            if png_fmt != 0 {
+                set_clipboard_bytes(png_fmt, &png_bytes)?;
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_snapshot_clipboard_images_produces_valid_png_and_dib() {
+        unsafe {
+            let d2d: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).unwrap();
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).unwrap();
+            let styles = TextStyles::create(&dwrite).unwrap();
+            let cases = build_preview_cases();
+            let snap = &cases[0].1;
+
+            let (png, dib) = render_snapshot_clipboard_images(
+                &d2d,
+                &dwrite,
+                &styles,
+                (384.0, 200.0),
+                snap,
+            )
+            .unwrap();
+
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+            assert!(png.len() > 2000);
+            let expected_dib_len = 40 + (768 * 400 * 4);
+            assert_eq!(dib.len(), expected_dib_len);
+            assert!(dib[40..].iter().any(|&b| b != 0));
+        }
+    }
 }

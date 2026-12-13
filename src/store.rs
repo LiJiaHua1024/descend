@@ -152,6 +152,7 @@ pub struct RenderSnapshot {
     pub config: HudConfig,
     pub hover_pos: Option<(f32, f32)>,
     pub is_window_hovered: bool,
+    pub copied_feedback: bool,
     pub now_ms: u64,
 }
 
@@ -233,6 +234,7 @@ impl AppState {
             config: self.config.clone(),
             hover_pos,
             is_window_hovered,
+            copied_feedback: false,
             now_ms: now_ms(),
         }
     }

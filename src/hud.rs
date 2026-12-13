@@ -1,5 +1,8 @@
 use crate::icon::{get_tray_icon, TrayIconKind};
-use crate::renderer::{paint_hud, to_utf16_nul, ButtonAction, HudLayout, TextStyles};
+use crate::protocol::now_ms;
+use crate::renderer::{
+    copy_snapshot_to_clipboard, paint_hud, to_utf16_nul, ButtonAction, HudLayout, TextStyles,
+};
 use crate::server::spawn_server;
 use crate::store::{detect_overfit, AppState, SessionStatus};
 use crate::theme::{palette, BackdropMode, ThemeId};
@@ -78,6 +81,7 @@ const IDM_AUTO_TRIM: u32 = 1005;
 const IDM_LOG_SCALE: u32 = 1006;
 const IDM_AUTOSTART: u32 = 1007;
 const IDM_CLEAR_COMPARE: u32 = 1008;
+const IDM_COPY_SCREENSHOT: u32 = 1009;
 const IDM_EXIT: u32 = 1099;
 const IDM_SELECT_BASE: u32 = 2000;
 const IDM_COMPARE_BASE: u32 = 3000;
@@ -98,6 +102,7 @@ struct HudWindow {
     tracking_mouse: bool,
     last_tray_kind: TrayIconKind,
     dirty_repaint: bool,
+    copied_until_ms: Option<u64>,
 }
 
 pub fn detach_if_standalone_console() {
@@ -210,6 +215,7 @@ pub fn run_hud(
             tracking_mouse: false,
             last_tray_kind: TrayIconKind::Idle,
             dirty_repaint: false,
+            copied_until_ms: None,
         });
 
         let raw_ptr = &mut *win as *mut HudWindow as *const core::ffi::c_void;
@@ -537,10 +543,11 @@ impl HudWindow {
         let dip_w = phys_w as f32 / scale;
         let dip_h = phys_h as f32 / scale;
 
-        let snap = {
+        let mut snap = {
             let g = self.state.lock().unwrap();
             g.snapshot(self.hover_pos, self.is_hovered)
         };
+        snap.copied_feedback = self.copied_until_ms.is_some_and(|t| snap.now_ms < t);
 
         let rt: ID2D1RenderTarget = self.rt.as_ref().unwrap().cast()?;
         rt.BeginDraw();
@@ -634,7 +641,14 @@ impl HudWindow {
             let g = self.state.lock().unwrap();
             g.any_running()
         };
-        if running || self.dirty_repaint {
+        let mut need_repaint = running || self.dirty_repaint;
+        if let Some(until) = self.copied_until_ms {
+            if now_ms() >= until {
+                self.copied_until_ms = None;
+                need_repaint = true;
+            }
+        }
+        if need_repaint {
             self.dirty_repaint = false;
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -668,6 +682,31 @@ impl HudWindow {
         };
         let insert_after = if next { HWND_TOPMOST } else { HWND_NOTOPMOST };
         let _ = SetWindowPos(self.hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    unsafe fn copy_screenshot(&mut self) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(self.hwnd, &mut rc);
+        let scale = (self.dpi / 96.0).max(0.5);
+        let dip_w = ((rc.right - rc.left).max(1) as f32) / scale;
+        let dip_h = ((rc.bottom - rc.top).max(1) as f32) / scale;
+        let snap = {
+            let g = self.state.lock().unwrap();
+            g.snapshot(None, false)
+        };
+        if copy_snapshot_to_clipboard(
+            self.hwnd,
+            &self.d2d,
+            &self.dwrite,
+            &self.styles,
+            (dip_w, dip_h),
+            &snap,
+        )
+        .is_ok()
+        {
+            self.copied_until_ms = Some(now_ms().saturating_add(1500));
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     unsafe fn apply_appearance(&mut self, recreate_rt: bool) {
@@ -881,6 +920,7 @@ impl HudWindow {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         append_item(menu, IDM_AUTO_TRIM, "Auto-Trim Warmup Spike", trim, false);
         append_item(menu, IDM_LOG_SCALE, "Logarithmic Y-Axis", log, false);
+        append_item(menu, IDM_COPY_SCREENSHOT, "Copy Screenshot", false, false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
 
         if sessions_info.is_empty() {
@@ -979,6 +1019,9 @@ impl HudWindow {
                 let mut g = self.state.lock().unwrap();
                 g.compare_id = None;
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            IDM_COPY_SCREENSHOT => {
+                self.copy_screenshot();
             }
             IDM_EXIT => {
                 let _ = DestroyWindow(self.hwnd);
