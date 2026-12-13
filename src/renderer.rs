@@ -3,6 +3,7 @@ use crate::store::{
     nice_ticks, unmap_y_val, LossPoint, OverfitWarning, RenderSnapshot, SessionState, SessionStatus,
 };
 use crate::theme::{color_f, palette, BackdropMode, GridStyle, ThemeId, ThemePalette};
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::GENERIC_WRITE;
@@ -12,13 +13,13 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1Factory, ID2D1Geometry, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -30,13 +31,13 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA,
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppPBGRA, IWICBitmap,
     IWICBitmapSource, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonAction {
@@ -1514,6 +1515,62 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
+unsafe fn render_snap_to_wic_bitmap(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    wic: &IWICImagingFactory,
+    styles: &TextStyles,
+    dip_size: (f32, f32),
+    scale: f32,
+    snap: &RenderSnapshot,
+) -> Result<IWICBitmap, Box<dyn std::error::Error>> {
+    let px_w = (dip_size.0 * scale).round().max(1.0) as u32;
+    let px_h = (dip_size.1 * scale).round().max(1.0) as u32;
+    let bitmap = wic.CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0 * scale,
+        dpiY: 96.0 * scale,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt: ID2D1RenderTarget = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
+    rt.BeginDraw();
+    paint_hud(&rt, d2d, dwrite, styles, dip_size, snap)?;
+    rt.EndDraw(None, None)?;
+    Ok(bitmap)
+}
+
+unsafe fn write_wic_bitmap_png(
+    wic: &IWICImagingFactory,
+    bitmap: &IWICBitmap,
+    px_w: u32,
+    px_h: u32,
+    out_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let wide = to_utf16_nul(&out_path.to_string_lossy());
+    let stream = wic.CreateStream()?;
+    stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
+    let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+    encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+    let mut frame = None;
+    let mut opts = None;
+    encoder.CreateNewFrame(&mut frame, &mut opts)?;
+    let frame = frame.ok_or("no PNG frame")?;
+    frame.Initialize(None)?;
+    frame.SetSize(px_w, px_h)?;
+    let mut fmt = GUID_WICPixelFormat32bppPBGRA;
+    frame.SetPixelFormat(&mut fmt)?;
+    frame.WriteSource(&bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
+    frame.Commit()?;
+    encoder.Commit()?;
+    Ok(())
+}
+
 pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(out_dir)?;
     unsafe {
@@ -1529,24 +1586,21 @@ pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
         let px_w = (dip_w * scale) as u32;
         let px_h = (dip_h * scale) as u32;
 
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+
         let cases = build_preview_cases();
         for (filename, snap) in cases {
-            let bitmap = wic.CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0 * scale,
-                dpiY: 96.0 * scale,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let rt: ID2D1RenderTarget = d2d.CreateWicBitmapRenderTarget(&bitmap, &props)?;
-            rt.BeginDraw();
-            paint_hud(&rt, &d2d, &dwrite, &styles, (dip_w, dip_h), &snap)?;
-            rt.EndDraw(None, None)?;
+            let bitmap = render_snap_to_wic_bitmap(&d2d, &dwrite, &wic, &styles, (dip_w, dip_h), scale, &snap)?;
 
             let final_bitmap = if snap.config.backdrop != BackdropMode::Solid {
                 let comp_bmp = wic.CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
@@ -1563,7 +1617,7 @@ pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
                         bottom: dip_h,
                     }),
                     1.0,
-                    windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                     None,
                 );
                 comp_rt.EndDraw(None, None)?;
@@ -1572,26 +1626,294 @@ pub fn render_preview_suite(out_dir: &Path) -> Result<(), Box<dyn std::error::Er
                 bitmap
             };
 
-            let out_path = out_dir.join(filename);
-            let wide = to_utf16_nul(&out_path.to_string_lossy());
-            let stream = wic.CreateStream()?;
-            stream.InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_WRITE.0)?;
-            let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-            encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-            let mut frame = None;
-            let mut opts = None;
-            encoder.CreateNewFrame(&mut frame, &mut opts)?;
-            let frame = frame.ok_or("no PNG frame")?;
-            frame.Initialize(None)?;
-            frame.SetSize(px_w, px_h)?;
-            let mut fmt = GUID_WICPixelFormat32bppPBGRA;
-            frame.SetPixelFormat(&mut fmt)?;
-            frame.WriteSource(&final_bitmap.cast::<IWICBitmapSource>()?, std::ptr::null())?;
-            frame.Commit()?;
-            encoder.Commit()?;
+            write_wic_bitmap_png(&wic, &final_bitmap, px_w, px_h, &out_dir.join(filename))?;
         }
+
+        render_theme_showcase(&d2d, &dwrite, &wic, &styles, &out_dir.join("showcase.png"))?;
     }
     Ok(())
+}
+
+unsafe fn render_theme_showcase(
+    d2d: &ID2D1Factory,
+    dwrite: &IDWriteFactory,
+    wic: &IWICImagingFactory,
+    styles: &TextStyles,
+    out_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::store::HudConfig;
+
+    let card_w = 384.0f32;
+    let card_h = 200.0f32;
+    let pad = 16.0f32;
+    let gap = 16.0f32;
+    let total_w = pad * 2.0 + card_w * 2.0 + gap; // 816 DIP
+    let total_h = pad * 2.0 + card_h * 2.0 + gap; // 448 DIP
+    let scale = 2.0f32;
+    let px_w = (total_w * scale) as u32; // 1632 px
+    let px_h = (total_h * scale) as u32; // 896 px
+
+    let s_obs = make_showcase_session("qwen35-9b-gold-sft", 150, 96, false, false, true);
+    let mut s_cmp = make_showcase_session("baseline-v4", 150, 96, false, false, false);
+    for p in &mut s_cmp.points {
+        p.ema += 0.18;
+    }
+    let s_paper = make_showcase_session("coldread-qlora-r16", 120, 110, true, false, false);
+    let s_phos = make_showcase_session("stave-v7-s1-sft", 80, 80, false, true, true);
+    let s_velvet = make_showcase_session("stave-v7-s2-dpo", 160, 118, false, false, true);
+
+    let cfg_solid = |theme: ThemeId| HudConfig {
+        theme,
+        backdrop: BackdropMode::Solid,
+        ..HudConfig::default()
+    };
+
+    let cards = [
+        (
+            pad,
+            pad,
+            false,
+            RenderSnapshot {
+                session: Some(s_obs),
+                compare_session: Some(s_cmp),
+                config: cfg_solid(ThemeId::Obsidian),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 96 * 2400,
+            },
+        ),
+        (
+            pad + card_w + gap,
+            pad,
+            true,
+            RenderSnapshot {
+                session: Some(s_paper),
+                compare_session: None,
+                config: cfg_solid(ThemeId::PaperLight),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 110 * 2400,
+            },
+        ),
+        (
+            pad,
+            pad + card_h + gap,
+            false,
+            RenderSnapshot {
+                session: Some(s_phos),
+                compare_session: None,
+                config: cfg_solid(ThemeId::Phosphor),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 80 * 2400,
+            },
+        ),
+        (
+            pad + card_w + gap,
+            pad + card_h + gap,
+            false,
+            RenderSnapshot {
+                session: Some(s_velvet),
+                compare_session: None,
+                config: cfg_solid(ThemeId::VelvetDusk),
+                hover_pos: None,
+                is_window_hovered: false,
+                now_ms: 1000 + 118 * 2400,
+            },
+        ),
+    ];
+
+    let canvas = wic.CreateBitmap(px_w, px_h, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad)?;
+    let props = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0 * scale,
+        dpiY: 96.0 * scale,
+        usage: D2D1_RENDER_TARGET_USAGE_NONE,
+        minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+    };
+    let rt: ID2D1RenderTarget = d2d.CreateWicBitmapRenderTarget(&canvas, &props)?;
+    let layer = rt.CreateLayer(None)?;
+
+    let mut card_bitmaps = Vec::with_capacity(4);
+    for (_, _, _, snap) in &cards {
+        let bmp = render_snap_to_wic_bitmap(d2d, dwrite, wic, styles, (card_w, card_h), scale, snap)?;
+        let d2d_bmp = rt.CreateBitmapFromWicBitmap(&bmp, None)?;
+        card_bitmaps.push(d2d_bmp);
+    }
+
+    rt.BeginDraw();
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(0x0E, 0x12, 0x1A, 1.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(0x17, 0x1D, 0x29, 1.0),
+        },
+    ];
+    let stop_coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    let bg_grad = rt.CreateLinearGradientBrush(
+        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2::new(0.0, 0.0),
+            endPoint: Vector2::new(0.0, total_h),
+        },
+        None,
+        &stop_coll,
+    )?;
+    rt.FillRectangle(
+        &D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: total_w,
+            bottom: total_h,
+        },
+        &bg_grad,
+    );
+
+    let shadow_outer = rt.CreateSolidColorBrush(&rgba(0x00, 0x00, 0x00, 0.24), None)?;
+    let shadow_inner = rt.CreateSolidColorBrush(&rgba(0x00, 0x00, 0x00, 0.34), None)?;
+    let dark_border = rt.CreateSolidColorBrush(&rgba(0xFF, 0xFF, 0xFF, 0.10), None)?;
+    let light_border = rt.CreateSolidColorBrush(&rgba(0x0F, 0x17, 0x2A, 0.16), None)?;
+
+    for ((x, y, is_light, _), d2d_bmp) in cards.iter().zip(card_bitmaps.iter()) {
+        let dest = D2D_RECT_F {
+            left: *x,
+            top: *y,
+            right: *x + card_w,
+            bottom: *y + card_h,
+        };
+        let rr = D2D1_ROUNDED_RECT {
+            rect: dest,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: dest.left - 1.5,
+                    top: dest.top + 3.0,
+                    right: dest.right + 1.5,
+                    bottom: dest.bottom + 5.5,
+                },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            },
+            &shadow_outer,
+        );
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: dest.left,
+                    top: dest.top + 2.0,
+                    right: dest.right,
+                    bottom: dest.bottom + 3.0,
+                },
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            &shadow_inner,
+        );
+
+        let clip_geom = d2d.CreateRoundedRectangleGeometry(&rr)?;
+        let clip_mask: ID2D1Geometry = clip_geom.cast()?;
+        let mut params = D2D1_LAYER_PARAMETERS {
+            contentBounds: dest,
+            geometricMask: ManuallyDrop::new(Some(clip_mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        rt.PushLayer(&params, &layer);
+        rt.DrawBitmap(d2d_bmp, Some(&dest), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        rt.PopLayer();
+        ManuallyDrop::drop(&mut params.geometricMask);
+        ManuallyDrop::drop(&mut params.opacityBrush);
+
+        rt.DrawRoundedRectangle(
+            &rr,
+            if *is_light { &light_border } else { &dark_border },
+            1.0,
+            None,
+        );
+    }
+
+    rt.EndDraw(None, None)?;
+    write_wic_bitmap_png(wic, &canvas, px_w, px_h, out_path)?;
+    Ok(())
+}
+
+fn make_showcase_session(
+    name: &str,
+    total: u64,
+    steps: u64,
+    with_eval_overfit: bool,
+    completed: bool,
+    with_eval: bool,
+) -> SessionState {
+    use crate::store::{ema_step, EvalPoint};
+
+    let mut s = SessionState::new(name.into(), name.into(), 1000);
+    s.total_steps = Some(total);
+    s.current_step = steps;
+    s.last_progress_ms = 1000 + steps * 2400;
+    if completed {
+        s.status = SessionStatus::Completed(Some(0));
+        s.ended_at_ms = Some(1000 + steps * 2400);
+    }
+    let mut ema = None;
+    for i in 1..=steps {
+        let t = i as f64 / total.max(1) as f64;
+        let spike = if i <= 3 { 5.0 * (-(i as f64) * 0.9).exp() } else { 0.0 };
+        let jitter = ((i as f64 * 1.73).sin() * 0.09) + ((i as f64 * 4.11).cos() * 0.045);
+        let base = 0.88 + 1.55 * (-3.1 * t).exp() + spike;
+        let raw = (base + jitter).max(0.12);
+        let e = ema_step(ema, raw, 0.18);
+        ema = Some(e);
+        let lr = 1e-4 * (0.5 * (1.0 + (std::f64::consts::PI * t).cos()));
+        let gn = 0.72 + (i as f64 * 0.7).sin().abs() * 0.35;
+        s.points.push(LossPoint {
+            step: i as f64,
+            loss: raw,
+            ema: e,
+            lr: Some(lr),
+            grad_norm: Some(gn),
+            epoch: Some(t * 3.0),
+            ts_ms: 1000 + i * 2400,
+        });
+        s.latest_lr = Some(lr);
+        s.latest_grad_norm = Some(gn);
+        if with_eval && i % 15 == 0 {
+            let eval_v = if with_eval_overfit && i > (steps * 60 / 100) {
+                e + 0.12 + ((i - steps * 60 / 100) as f64) * 0.011
+            } else {
+                e + 0.10
+            };
+            s.eval_points.push(EvalPoint {
+                step: i as f64,
+                eval_loss: eval_v,
+                ts_ms: 1000 + i * 2400,
+            });
+        } else if with_eval_overfit && i % 15 == 0 {
+            let eval_v = if i > (steps * 60 / 100) {
+                e + 0.12 + ((i - steps * 60 / 100) as f64) * 0.011
+            } else {
+                e + 0.10
+            };
+            s.eval_points.push(EvalPoint {
+                step: i as f64,
+                eval_loss: eval_v,
+                ts_ms: 1000 + i * 2400,
+            });
+        }
+    }
+    s
 }
 
 fn build_preview_cases() -> Vec<(&'static str, RenderSnapshot)> {
