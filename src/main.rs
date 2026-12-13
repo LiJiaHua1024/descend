@@ -1,12 +1,19 @@
 mod client;
+#[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
 mod hud;
+#[cfg(windows)]
 mod icon;
 mod parser;
 mod protocol;
+#[cfg(windows)]
 mod renderer;
+#[cfg(windows)]
 mod server;
+#[cfg(windows)]
 mod store;
+#[cfg(windows)]
 mod theme;
 
 use clap::{Parser, Subcommand};
@@ -102,12 +109,19 @@ fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
         None => {
-            hud::detach_if_standalone_console();
-            if let Err(e) = hud::run_hud(default_addr(), false, false, false) {
-                eprintln!("descend hud error: {e}");
-                1
-            } else {
-                0
+            #[cfg(windows)]
+            {
+                hud::detach_if_standalone_console();
+                if let Err(e) = hud::run_hud(default_addr(), false, false, false) {
+                    eprintln!("descend hud error: {e}");
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                non_windows_hud_notice()
             }
         }
         Some(Commands::Hud {
@@ -116,17 +130,25 @@ fn main() {
             allow_hidden_desktop,
             no_desktop_hop,
         }) => {
-            hud::detach_if_standalone_console();
-            if let Err(e) = hud::run_hud(
-                addr.unwrap_or_else(default_addr),
-                hidden,
-                allow_hidden_desktop,
-                no_desktop_hop,
-            ) {
-                eprintln!("descend hud error: {e}");
-                1
-            } else {
-                0
+            #[cfg(windows)]
+            {
+                hud::detach_if_standalone_console();
+                if let Err(e) = hud::run_hud(
+                    addr.unwrap_or_else(default_addr),
+                    hidden,
+                    allow_hidden_desktop,
+                    no_desktop_hop,
+                ) {
+                    eprintln!("descend hud error: {e}");
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (hidden, addr, allow_hidden_desktop, no_desktop_hop);
+                non_windows_hud_notice()
             }
         }
         Some(Commands::Run {
@@ -164,17 +186,33 @@ fn main() {
             !no_spawn,
         ),
         Some(Commands::RenderPreview { out }) => {
-            if let Err(e) = renderer::render_preview_suite(&out) {
-                eprintln!("render-preview error: {e}");
-                1
-            } else {
-                0
+            #[cfg(windows)]
+            {
+                if let Err(e) = renderer::render_preview_suite(&out) {
+                    eprintln!("render-preview error: {e}");
+                    1
+                } else {
+                    0
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = out;
+                non_windows_hud_notice()
             }
         }
     };
     if code != 0 {
         std::process::exit(code);
     }
+}
+
+#[cfg(not(windows))]
+fn non_windows_hud_notice() -> i32 {
+    eprintln!(
+        "descend HUD is Windows-only. On Linux/macOS, forward training logs with `descend run|pipe|watch|demo` over SSH (`ssh -R 47891:127.0.0.1:47891`) to a Windows desktop running `descend`."
+    );
+    1
 }
 
 fn infer_run_name(explicit: Option<String>, fallback_cmd: Option<&[String]>) -> String {

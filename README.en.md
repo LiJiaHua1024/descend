@@ -14,7 +14,7 @@
 - Draws raw step loss alongside an EMA-smoothed monotone cubic curve, with `eval_loss` / `nll` overlay, warmup spike auto-trimming, logarithmic Y-axis scaling, and pinned reference run comparison.
 - Flags `NaN` or non-finite values immediately and shows a conservative amber overfit indicator when validation loss rises across consecutive evaluations while training loss continues to fall.
 - Parses HuggingFace `transformers` / `trl` Python dicts, JSONL lines, generic `key=value` or `key: value` logs, and `tqdm` progress bars.
-- Works over SSH port forwarding for watching remote GPU training runs on a local Windows desktop.
+- Compiles natively on Linux and macOS (CLI-only forwarder without Win32 dependencies) and pairs with SSH port forwarding to stream remote GPU training runs back to your local Windows desktop.
 
 ## Usage
 

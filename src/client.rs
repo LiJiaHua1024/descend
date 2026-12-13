@@ -2,13 +2,17 @@ use crate::protocol::WireEvent;
 use std::collections::VecDeque;
 use std::io::{BufWriter, ErrorKind, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const MAX_HISTORY_EVENTS: usize = 10_000;
 const RECONNECT_INTERVAL: Duration = Duration::from_millis(400);
@@ -217,6 +221,7 @@ fn try_connect(addr: &str) -> Option<TcpStream> {
     Some(stream)
 }
 
+#[cfg(windows)]
 pub fn send_control_once(addr: &str, action: &str) -> bool {
     let Some(mut stream) = try_connect(addr) else {
         return false;
@@ -233,6 +238,7 @@ pub fn send_control_once(addr: &str, action: &str) -> bool {
     false
 }
 
+#[cfg(windows)]
 pub fn ensure_hud_running(addr: &str) {
     if try_connect(addr).is_some() {
         return;
@@ -273,6 +279,9 @@ pub fn ensure_hud_running(addr: &str) {
         }
     }
 }
+
+#[cfg(not(windows))]
+pub fn ensure_hud_running(_addr: &str) {}
 
 #[cfg(test)]
 mod tests {
